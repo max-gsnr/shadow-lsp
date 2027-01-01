@@ -4,6 +4,7 @@ import { builtInCandidates, sourceFile } from "./candidates.ts";
 import type { Candidate } from "./candidates.ts";
 import { command, diagnose, diagnosticDelta, git, projectRoot, publicError, runTargetedTests } from "./checks.ts";
 import type { Diagnostic } from "./checks.ts";
+import { fixturePaths, readVerifiedFixture, testFile } from "./fixture.ts";
 import { removeShadow, sweepShadows, withRepoLock } from "./repo-lock.ts";
 import type { openTrustedShadow } from "./trusted-shadow.ts";
 
@@ -36,6 +37,8 @@ export const maxPatchBytes = 32_768;
 const baselineTag = "shadowlsp-baseline";
 const baselineSubject = "Baseline sample workspace";
 const unsigned = ["-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"];
+const statusOptions = ["--untracked-files=normal", "--no-show-stash", "--ignore-submodules=none"];
+const logOptions = ["--no-show-signature", "--no-notes", "--no-decorate", "--encoding=UTF-8", "--no-color"];
 const runtimePath = () => process.env.SHADOWLSP_RUNTIME ?? join(projectRoot, ".shadow-lsp-runtime");
 export type ValidationMode = "legacy" | "compiler" | "virtual" | "cache" | "default";
 type Shadow = NonNullable<Awaited<ReturnType<typeof openTrustedShadow>>>;
@@ -95,22 +98,31 @@ export class Workspace {
       await access(join(main, ".git"));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      await git(["init", "-b", "main"], main);
+      await git(["init", "--template=", "-b", "main"], main);
     }
-    if ((await command("git", ["rev-parse", "--verify", "--quiet", "HEAD"], main)).code === 1) {
+    if (!await Workspace.hasRef(main, "HEAD")) {
       await cp(template, main, { recursive: true });
-      await git(["add", "--all"], main);
+      await git(["add", "--force", "--", ...fixturePaths], main);
       await Workspace.commit(main, baselineSubject);
     }
     const tagRef = "refs/tags/" + baselineTag;
-    if ((await command("git", ["rev-parse", "--verify", "--quiet", tagRef], main)).code === 1) {
+    if (!await Workspace.hasRef(main, tagRef)) {
       const rootCommit = await git(["rev-list", "--max-parents=0", "HEAD"], main);
-      if (rootCommit.includes("\n") || await git(["show", "-s", "--format=%s", rootCommit], main) !== baselineSubject) {
+      if (rootCommit.includes("\n") || await git(["show", "-s", ...logOptions, "--format=%s", rootCommit], main) !== baselineSubject) {
         throw new Error("The generated repository is missing its original baseline commit");
+      }
+      if (!await readVerifiedFixture(template, main, rootCommit)) {
+        throw new Error("The generated baseline commit does not match the shipped fixture manifest");
       }
       await git([...unsigned, "tag", baselineTag, rootCommit], main);
     }
     return git(["rev-parse", "--verify", tagRef + "^{commit}"], main);
+  }
+
+  private static async hasRef(main: string, ref: string) {
+    const result = await command("git", ["rev-parse", "--verify", "--quiet", ref], main);
+    if (result.code === 0 || result.code === 1) return result.code === 0;
+    throw new Error(result.stderr.trim() || "Could not check generated repository refs");
   }
 
   private static async initialize(root: string, main: string, template: string, mode: ValidationMode) {
@@ -140,11 +152,12 @@ export class Workspace {
   }
 
   private static commit(cwd: string, subject: string, body = "") {
-    return git([...unsigned, "-c", "user.name=ShadowLSP", "-c", "user.email=demo@shadowlsp.local", "-c", "core.hooksPath=/dev/null", "commit", "-m", subject, "-m", body], cwd);
+    return git([...unsigned, "-c", "user.name=ShadowLSP", "-c", "user.email=demo@shadowlsp.local", "-c", "core.hooksPath=/dev/null",
+      "-c", "i18n.commitEncoding=UTF-8", "commit", "--cleanup=verbatim", "-m", subject, "-m", body], cwd);
   }
 
   private static worktreeStatus(main: string) {
-    return git(["--no-optional-locks", "status", "--short", "--untracked-files=normal"], main);
+    return git(["--no-optional-locks", "-c", "color.status=never", "status", "--short", "--no-branch", ...statusOptions], main);
   }
 
   private worktreeStatus() {
@@ -163,7 +176,7 @@ export class Workspace {
   getWorkspaceFiles() {
     return withRepoLock(this.root, async () => {
       const commit = await git(["rev-parse", "HEAD"], this.main);
-      const files = await Promise.all([sourceFile, "test/task-queue.test.mjs"].map(async (path) => {
+      const files = await Promise.all([sourceFile, testFile].map(async (path) => {
         const result = await command("git", ["show", commit + ":" + path], this.main);
         if (result.code) throw new Error("Unable to read " + path + " from main");
         return { path, content: result.stdout };
@@ -175,7 +188,8 @@ export class Workspace {
   private async readMainWorkspaceStatus() {
     const [status, commit, subject, body] = await Promise.all([
       this.worktreeStatus(), git(["rev-parse", "HEAD"], this.main),
-      git(["log", "-1", "--format=%s"], this.main), git(["log", "-1", "--format=%b"], this.main),
+      git(["log", "-1", ...logOptions, "--format=%s", "HEAD", "--"], this.main),
+      git(["log", "-1", ...logOptions, "--format=%b", "HEAD", "--"], this.main),
     ]);
     const untouched = status === "" && commit === this.baselineCommit;
     const promoted = subject.startsWith("Promote ") ? subject.slice("Promote ".length) : null;
@@ -216,7 +230,7 @@ export class Workspace {
 
   private async validationBase(fast: boolean) {
     if (fast) {
-      const output = await git(["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal"], this.main);
+      const output = await git(["--no-optional-locks", "status", "--porcelain=v2", "--branch", ...statusOptions], this.main);
       const lines = output.split("\n");
       const commit = /^# branch\.oid ([a-f0-9]{40}|[a-f0-9]{64})$/.exec(lines[0])?.[1];
       if (commit === this.baselineCommit) {
@@ -281,7 +295,7 @@ export class Workspace {
     const patch = candidate.patch.endsWith("\n") ? candidate.patch : candidate.patch + "\n";
     await writeFile(patchPath, patch, { mode: 0o600 });
     const apply = async (args: string[]) => {
-      const result = await command("git", ["apply", ...args, patchPath], cwd);
+      const result = await command("git", ["-c", "apply.ignoreWhitespace=no", "apply", ...args, patchPath], cwd);
       if (result.code) throw new Error("Patch does not apply to " + sourceFile + ". Check the unified diff and baseline context.");
       return result.stdout.trim();
     };
@@ -289,8 +303,9 @@ export class Workspace {
     const allowed = new RegExp("^\\d+\\t\\d+\\t" + sourceFile.replace(".", "\\.") + "\\0$");
     if (!allowed.test(summary)) throw new Error("A patch may modify only " + sourceFile);
     await apply(["--index", "--whitespace=nowarn"]);
-    const changed = await git(["diff", "--cached", "--raw", "--"], cwd);
-    if (!changed.startsWith(":100644 100644 ") || !changed.endsWith("\t" + sourceFile) || !changed.includes(" M\t")) {
+    const changed = await git(["diff", "--cached", "--raw", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--"], cwd);
+    const [record, path, ...extra] = changed.split("\t");
+    if (extra.length || path !== sourceFile || !/^:100644 100644 [a-f0-9]+ [a-f0-9]+ M$/.test(record)) {
       throw new Error("The patch must edit the existing source file without changing its mode");
     }
   }

@@ -13,6 +13,8 @@ npm start
 
 Open **http://127.0.0.1:3000**, click **Run Shadow Validation**, and compare the candidates. Expand any card to inspect its diagnostics, test cases, or diff. Promote **Strict Type-Safe Fix**, then click **Reset Repo** to replay the run. To try a custom patch, copy a built-in unified diff, edit it, and save it in **Custom patch**.
 
+To build the compiled distribution, run `npm ci && npm run build:dist` from the source root. Copy or archive `dist/` as a unit. From the compiled root, run `npm ci` (including dev dependencies; the runner uses TypeScript), then `npm start`, `npm run cli -- run`, or `npm run cli -- --reset`. No TypeScript application entrypoint is needed; the sample fixture intentionally still contains TypeScript source.
+
 | Candidate | TypeScript delta | Targeted tests |
 | --- | --- | --- |
 | A — Strict Type-Safe Fix | −3 errors, +0 warnings | 5/5 pass |

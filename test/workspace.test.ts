@@ -193,6 +193,84 @@ test("workspace guards detect untracked files even when Git hides them by defaul
   assert.equal(replay.mainUntouched, false);
 });
 
+test("bootstrap verifies the shipped fixture under both system and global Git settings", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "shadowlsp-git-config-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const excludes = join(root, "excludes");
+  const template = join(root, "git-template");
+  await mkdir(template);
+  await writeFile(join(template, "template-marker"), "not for the generated repository");
+  await writeFile(excludes, "*.mjs\n*.local\n");
+  const system = join(root, "system-config");
+  const global = join(root, "global-config");
+  const profile = `[core]
+  excludesFile = "${excludes}"
+  autocrlf = true
+[init]
+  templateDir = "${template}"
+  defaultObjectFormat = sha256
+[status]
+  showUntrackedFiles = no
+  branch = true
+[commit]
+  gpgSign = true
+[tag]
+  gpgSign = true
+[log]
+  showSignature = true
+[apply]
+  ignoreWhitespace = change
+[i18n]
+  logOutputEncoding = ISO-8859-1
+`;
+  const saved = { GIT_CONFIG_SYSTEM: system, GIT_CONFIG_GLOBAL: global, GIT_CONFIG_NOSYSTEM: "0" };
+  for (const [key, value] of Object.entries(saved)) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    process.env[key] = value;
+  }
+  for (const layer of ["system", "global"]) {
+    await writeFile(system, layer === "system" ? profile : "");
+    await writeFile(global, layer === "global" ? profile : "");
+    const runtime = join(root, layer);
+    const fast = await Workspace.open(runtime, "default");
+    const native = await Workspace.open(runtime, "legacy");
+    assert.equal(await git(["ls-files", "test/task-queue.test.mjs"], fast.main), "test/task-queue.test.mjs");
+    assert.ok(!(await readdir(join(fast.main, ".git"))).includes("template-marker"));
+    assert.equal((await fast.getMainWorkspaceStatus()).commit.length, 64);
+    const ignored = join(fast.main, "ordinary.local");
+    await writeFile(ignored, "still ignored");
+    assert.equal((await fast.getMainWorkspaceStatus()).clean, true);
+    const [a] = fast.select(["a"]);
+    const virtual = await fast.runCandidates([a]);
+    const actual = await native.runCandidates(native.select(["a"]));
+    assert.equal(virtual.results[0].strategy, "virtual");
+    assert.equal(actual.results[0].step, "done");
+    const evidence = ({ diagnostics, tests, delta }: CandidateEvent) => ({ diagnostics, tests, delta });
+    assert.deepEqual(evidence(virtual.results[0]), evidence(actual.results[0]));
+    assert.equal((await fast.promoteCandidate(a, virtual)).tests.passed, 5);
+    assert.equal((await fast.resetMainWorkspace()).untouched, true);
+    assert.equal(await git(["log", "-1", "--format=%G?"], fast.main), "N");
+    await writeFile(join(fast.main, "ordinary.txt"), "not ignored");
+    await assert.rejects(fast.runCandidates([a]), /uncommitted/);
+  }
+});
+
+test("bootstrap refuses to tag a recovered root whose tree is incomplete", async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-incomplete-root-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const main = join(runtime, "sample-repo");
+  await mkdir(main);
+  await git(["init", "--template=", "-b", "main"], main);
+  await git(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false",
+    "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-m", "Baseline sample workspace"], main);
+  await assert.rejects(Workspace.open(runtime), /does not match the shipped fixture manifest/);
+  assert.equal(await git(["tag", "--list", "shadowlsp-baseline"], main), "");
+});
+
 test("partial worker TAP falls back to native and cannot populate the replay cache", async (t) => {
   const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-partial-tap-"));
   t.after(() => rm(runtime, { recursive: true, force: true }));

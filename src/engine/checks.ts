@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { join, posix } from "node:path";
+import { delimiter, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const projectRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -27,6 +27,23 @@ export function publicError(value: unknown, cwd?: string) {
 export async function command(executable: string, args: string[], cwd: string, timeout = 30_000, signal?: AbortSignal) {
   const env: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: "", NO_COLOR: "1" };
   delete env.NODE_TEST_CONTEXT;
+  if (executable === "git") {
+    for (const key of [
+      "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+      "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE",
+      "GIT_REPLACE_REF_BASE", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_TEMPLATE_DIR",
+      "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+      "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
+      "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "EMAIL",
+    ]) delete env[key];
+    env.GIT_CEILING_DIRECTORIES = delimiter + dirname(resolve(cwd));
+    env.GIT_NO_REPLACE_OBJECTS = "1";
+    env.GIT_ATTR_NOSYSTEM = "1";
+    args = [
+      "-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "-c", "core.untrackedCache=false",
+      "-c", "core.attributesFile=/dev/null", ...args,
+    ];
+  }
   return new Promise<{ stdout: string; stderr: string; code: number }>((resolve, reject) => {
     execFile(executable, args, { cwd, timeout, maxBuffer: 1024 * 1024, env, signal }, (error, stdout, stderr) => {
       if (!error) return resolve({ stdout, stderr, code: 0 });

@@ -51,15 +51,17 @@ export class Workspace {
   private current: { commit: string; diagnostics: Diagnostic[] };
   private readonly builtInPatches: ReadonlyMap<string, string>;
   private readonly mode: ValidationMode;
+  private readonly baselineSource: string;
   private shadow?: Shadow;
   private readonly trustedResults = new Map<string, { diagnostics: Diagnostic[]; tests: TestResults }>();
 
-  private constructor(root: string, candidates: Candidate[], baseline: Diagnostic[], baselineCommit: string, mode: ValidationMode) {
+  private constructor(root: string, baselineSource: string, baseline: Diagnostic[], baselineCommit: string, mode: ValidationMode) {
     this.root = root;
     this.mode = mode;
     this.main = join(root, "sample-repo");
-    this.candidates = candidates;
-    this.builtInPatches = new Map(candidates.map(({ id, patch }) => [id, patch]));
+    this.baselineSource = baselineSource;
+    this.candidates = builtInCandidates(baselineSource);
+    this.builtInPatches = new Map(this.candidates.map(({ id, patch }) => [id, patch]));
     this.baseline = baseline;
     this.baselineCommit = baselineCommit;
     this.current = { commit: baselineCommit, diagnostics: baseline };
@@ -97,7 +99,7 @@ export class Workspace {
     const commit = await git(["rev-parse", "--verify", tagRef + "^{commit}"], main);
     await sweepShadows(root, main);
     const baselineSource = await readFile(join(template, sourceFile), "utf8");
-    const workspace = new Workspace(root, builtInCandidates(baselineSource), [], commit, mode);
+    const workspace = new Workspace(root, baselineSource, [], commit, mode);
     const head = await git(["rev-parse", "HEAD"], main);
     if (mode !== "legacy" && mode !== "compiler") {
       workspace.shadow = await (await import("./trusted-shadow.ts")).openTrustedShadow(template, main, commit, workspace.builtInPatches, mode === "default");
@@ -198,12 +200,22 @@ export class Workspace {
   }
 
   async runCandidates(candidates: Candidate[], emit: (event: CandidateEvent) => void = () => {}, signal?: AbortSignal): Promise<Validation> {
+    return this.validate(candidates, emit, signal, false);
+  }
+
+  runBuiltInVariant(variant: number, emit: (event: CandidateEvent) => void = () => {}) {
+    if (!Number.isSafeInteger(variant) || variant < 1) throw new Error("Invalid built-in variant");
+    return this.validate(builtInCandidates(this.baselineSource, variant), emit, undefined, true)
+      .then(({ results, mainUntouched }) => ({ results, mainUntouched }));
+  }
+
+  private async validate(candidates: Candidate[], emit: (event: CandidateEvent) => void, signal: AbortSignal | undefined, fresh: boolean): Promise<Validation> {
     signal?.throwIfAborted();
     if (this.mutating) throw new Error("Workspace is being updated");
     this.activeRuns++;
     try {
       const selected = candidates.map((candidate) => ({ ...candidate }));
-      const virtual = Boolean(this.shadow && selected.every((candidate) => this.isBuiltIn(candidate)));
+      const virtual = Boolean(this.shadow && (fresh || selected.every((candidate) => this.isBuiltIn(candidate))));
       const fast = virtual && this.mode === "default";
       const status = await withRepoLock(this.root, async () => {
         await this.sweep(!fast);
@@ -219,7 +231,7 @@ export class Workspace {
       for (const candidate of selected) emit({ candidateId: candidate.id, step: "queued", baseCommit: status.commit });
       const results = await Promise.all(selected.map((candidate) =>
         virtual && this.shadow
-          ? this.runVirtual(this.shadow, candidate, status.commit, reference, emit, signal)
+          ? this.runVirtual(this.shadow, candidate, status.commit, reference, emit, signal, fresh)
           : this.runCandidate(candidate, status.commit, reference, emit, signal)));
       signal?.throwIfAborted();
       const after = await withRepoLock(this.root, () => this.validationBase(fast));
@@ -251,10 +263,11 @@ export class Workspace {
     return this.builtInPatches.get(candidate.id) === candidate.patch;
   }
 
-  private async runVirtual(shadow: Shadow, candidate: Candidate, baseCommit: string, reference: Diagnostic[], emit: (event: CandidateEvent) => void, signal?: AbortSignal): Promise<CandidateEvent> {
+  private async runVirtual(shadow: Shadow, candidate: Candidate, baseCommit: string, reference: Diagnostic[], emit: (event: CandidateEvent) => void, signal: AbortSignal | undefined, fresh: boolean): Promise<CandidateEvent> {
     const start = performance.now();
-    const memoize = this.mode === "cache" || this.mode === "default";
-    const cached = this.trustedResults.get(candidate.id);
+    const memoize = !fresh && (this.mode === "cache" || this.mode === "default");
+    const cached = memoize ? this.trustedResults.get(candidate.id) : undefined;
+    const patch = fresh ? candidate.patch : undefined;
     const strategy = cached ? "cached" : "virtual";
     const timings: Partial<Timings> = { worktreeMs: 0, patchMs: 0, cleanupMs: 0 };
     const event = (step: Step, data: Partial<CandidateEvent> = {}) => {
@@ -270,18 +283,19 @@ export class Workspace {
         return event("done", { diagnostics, tests, delta: diagnosticDelta(reference, diagnostics) });
       }
       event("creating_worktree");
+      const runTests = shadow.prepareTest(candidate.id, patch);
       await new Promise<void>((resolve) => setImmediate(resolve));
       signal?.throwIfAborted();
       event("applying_patch");
       event("running_lsp");
       const compilerStart = performance.now();
-      const diagnostics = shadow.diagnose(candidate.id);
+      const diagnostics = shadow.diagnose(candidate.id, patch);
       timings.lspMs = Math.round(performance.now() - compilerStart);
       const delta = diagnosticDelta(reference, diagnostics);
       signal?.throwIfAborted();
       event("running_tests", { diagnostics, delta });
       const testStart = performance.now();
-      const tests = await shadow.test(candidate.id, signal);
+      const tests = await runTests(signal);
       timings.testMs = Math.round(performance.now() - testStart);
       signal?.throwIfAborted();
       if (memoize && tests.cases.length === 5) this.trustedResults.set(candidate.id, structuredClone({ diagnostics, tests }));

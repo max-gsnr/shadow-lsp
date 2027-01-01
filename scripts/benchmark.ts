@@ -1,141 +1,123 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
-import { availableParallelism, cpus, platform, release, tmpdir } from "node:os";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { availableParallelism, cpus, platform, release, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import ts from "typescript";
 import { Workspace } from "../src/engine/workspace.ts";
-import type { CandidateEvent, ValidationMode } from "../src/engine/workspace.ts";
+import type { CandidateEvent } from "../src/engine/workspace.ts";
 
-const iterations = Number(process.env.SHADOWLSP_BENCH_RUNS ?? 24);
-if (!Number.isInteger(iterations) || iterations < 1) throw new Error("Set SHADOWLSP_BENCH_RUNS to a positive integer");
+const runs = Number(process.env.SHADOWLSP_BENCH_RUNS ?? 12);
+const repeats = Number(process.env.SHADOWLSP_BENCH_REPEATS ?? 3);
+assert.ok(Number.isSafeInteger(runs) && runs > 0 && Number.isSafeInteger(repeats) && repeats > 0, "Benchmark runs and repeats must be positive integers");
 const exec = promisify(execFile);
 const round = (n: number) => Number(n.toFixed(3));
-const stats = (values: number[]) => {
-  const sorted = values.toSorted((a, b) => a - b);
-  return {
-    p50: round(sorted[Math.ceil(sorted.length * .50) - 1]),
-    p95: round(sorted[Math.ceil(sorted.length * .95) - 1]),
-    mean: round(sorted.reduce((a, b) => a + b, 0) / sorted.length),
-  };
-};
+const modes = ["legacy", "default", "memoized replay", "docker"] as const;
+type Mode = typeof modes[number];
 
-async function run(mode: ValidationMode, sandbox = false) {
-  const directory = await mkdtemp(join(tmpdir(), "shadowlsp-bench-"));
+function stats(values: number[]) {
+  const sorted = values.toSorted((a, b) => a - b);
+  const percentile = (p: number) => sorted[Math.ceil(sorted.length * p) - 1];
+  const fence = percentile(.75) + 1.5 * (percentile(.75) - percentile(.25));
+  return {
+    min: round(sorted[0]), p50: round(percentile(.50)), p95: round(percentile(.95)),
+    mean: round(sorted.reduce((a, b) => a + b, 0) / sorted.length), max: round(sorted.at(-1)!),
+    highOutlierFence: round(fence), highOutliers: values.filter((value) => value > fence).map(round),
+  };
+}
+
+async function run(mode: Mode, repeat: number) {
+  const root = await mkdtemp(join(tmpdir(), "shadowlsp-bench-"));
   try {
-    let time = performance.now();
-    const workspace = await Workspace.open(directory, mode);
-    const openMs = performance.now() - time;
+    const openStart = performance.now();
+    const workspace = await Workspace.open(root, mode === "legacy" ? "legacy" : "default");
+    const openMs = round(performance.now() - openStart);
     const baseline = (await workspace.getMainWorkspaceStatus()).baselineDiagnostics;
-    const candidates = sandbox ? workspace.select([], workspace.candidates[0].patch) : workspace.candidates;
-    const measurements = [];
-    let evidence: unknown;
-    let last: Awaited<ReturnType<Workspace["runCandidates"]>> | undefined;
-    for (let i = 0; i <= iterations; i++) {
+    const candidates = mode === "docker" ? workspace.select([], workspace.candidates[0].patch) : workspace.candidates;
+    const samples = [];
+    const proof = [];
+    for (let i = 0; i <= runs; i++) {
       let queuedAt = 0;
       let doneAt = 0;
-      time = performance.now();
-      const result = await workspace.runCandidates(candidates, ({ step }) => {
+      const emit = ({ step }: CandidateEvent) => {
         if (step === "queued" && !queuedAt) queuedAt = performance.now();
         if (step === "done") doneAt = performance.now();
-      });
+      };
+      const start = performance.now();
+      const result = await (mode === "legacy" || mode === "default"
+        ? workspace.runBuiltInVariant(repeat * (runs + 1) + i + 1, emit)
+        : workspace.runCandidates(candidates, emit));
       const end = performance.now();
-      if (!result.mainUntouched || result.results.some((item) => item.step !== "done" || item.cleanupWarning)) {
-        throw new Error(JSON.stringify(result));
-      }
-      if (!sandbox && ["virtual", "cache", "default"].includes(mode)) {
-        assert.ok(result.results.every(({ strategy }) => strategy === (!i || mode === "virtual" ? "virtual" : "cached")), "Unexpected runner fallback");
-      }
-      const proof = result.results.map(({ candidateId, diagnostics, tests, delta }) => ({ candidateId, diagnostics, tests, delta }));
-      if (i) assert.deepEqual(proof, evidence);
-      else evidence = proof;
-      const phases = result.results.map(({ timings }: CandidateEvent) => ({
-        worktree: timings?.worktreeMs ?? 0, patch: timings?.patchMs ?? 0, diagnostics: timings?.lspMs ?? 0,
-        tests: timings?.testMs ?? 0, cleanup: timings?.cleanupMs ?? 0,
-      }));
-      measurements.push({ wall: end - time, before: queuedAt - time, after: end - doneAt, phases });
-      last = result;
+      assert.ok(result.mainUntouched && result.results.every((item) => item.step === "done" && !item.cleanupWarning), JSON.stringify(result));
+      assert.ok(result.results.every(({ strategy, timings, tests }) =>
+        strategy === (mode === "default" || mode === "memoized replay" && !i ? "virtual" : mode === "memoized replay" ? "cached" : undefined)
+        && (strategy === "cached" || timings?.lspMs !== undefined && timings.testMs !== undefined)
+        && tests?.cases.length === 5), "Unexpected runner fallback or incomplete checks");
+      proof.push(result.results.map(({ candidateId, diagnostics, tests, delta }) => ({ candidateId, diagnostics, tests, delta })));
+      if (mode === "memoized replay" || mode === "docker") assert.deepEqual(proof.at(-1), proof[0]);
+      samples.push({
+        wall: round(end - start), beforeQueued: round(queuedAt - start), afterDone: round(end - doneAt),
+        candidatePhases: result.results.map(({ timings }) => timings),
+      });
     }
-    const [cold, ...warm] = measurements;
-    const phases = warm.flatMap((item) => item.phases);
-    let mutation;
-    if (last && !sandbox && (mode === "legacy" || mode === "default")) {
-      time = performance.now();
-      await workspace.promoteCandidate(candidates[0], last);
-      const promoteMs = round(performance.now() - time);
-      time = performance.now();
-      await workspace.resetMainWorkspace();
-      mutation = { promoteMs, resetMs: round(performance.now() - time) };
-    }
-    return {
-      openMs: round(openMs),
-      firstRunMs: round(cold.wall),
-      warmWallMs: stats(warm.map((item) => item.wall)),
-      beforeWorkMs: stats(warm.map((item) => item.before)),
-      afterWorkMs: stats(warm.map((item) => item.after)),
-      warmCandidatePhasesMs: Object.fromEntries(
-        (["worktree", "patch", "diagnostics", "tests", "cleanup"] as const).map((key) => [key, stats(phases.map((phase) => phase[key]))]),
-      ),
-      rawWarmWallMs: warm.map(({ wall }) => round(wall)),
-      mutation, baseline, evidence,
-    };
+    return { openMs, samples, proof, baseline };
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
   }
 }
 
-const environment = {
-  node: process.version,
-  typescript: ts.version,
-  git: execFileSync("git", ["--version"], { encoding: "utf8" }).trim(),
-  os: platform() + " " + release(),
-  arch: process.arch,
-  cpu: cpus()[0]?.model,
-  availableParallelism: availableParallelism(),
-  iterations,
-};
-const modes = ["legacy", "compiler", "virtual", "cache", "default"] as const;
-const selected = process.env.SHADOWLSP_BENCH_MODE;
-if (selected && !modes.some((mode) => mode === selected)) throw new Error("Unknown benchmark mode");
-
-async function child(mode: ValidationMode | "docker"): Promise<Awaited<ReturnType<typeof run>>> {
-  const result = await exec(process.execPath, [fileURLToPath(import.meta.url), mode], { maxBuffer: 1024 * 1024 });
-  return JSON.parse(result.stdout);
+async function child(mode: Mode, repeat: number): Promise<Awaited<ReturnType<typeof run>>> {
+  const { stdout } = await exec(process.execPath, [fileURLToPath(import.meta.url), mode, String(repeat)], { maxBuffer: 16 * 1024 * 1024 });
+  return JSON.parse(stdout);
 }
 
 async function main() {
-  const builtIn: Record<string, unknown> = {};
-  let reference;
-  for (const mode of modes) {
-    if (selected && mode !== selected) continue;
-    const { baseline, evidence, ...timings } = await child(mode);
-    if (reference) assert.deepEqual({ baseline, evidence }, reference);
-    else reference = { baseline, evidence };
-    builtIn[mode] = timings;
+  const environment = {
+    node: process.version, npm: process.env.npm_config_user_agent?.match(/\bnpm\/(\S+)/)?.[1],
+    typescript: ts.version, git: execFileSync("git", ["--version"], { encoding: "utf8" }).trim(),
+    platform: platform(), kernel: release(), arch: process.arch,
+    os: /^PRETTY_NAME="?([^"\n]+)"?$/m.exec(await readFile("/etc/os-release", "utf8").catch(() => ""))?.[1],
+    cpu: cpus()[0]?.model, logicalCpus: cpus().length, availableParallelism: availableParallelism(), ramBytes: totalmem(),
+    repeats, runsPerRepeat: runs,
+  };
+  const fresh = { legacy: [], default: [] } as Record<"legacy" | "default", Awaited<ReturnType<typeof child>>[]>;
+  const replay = [];
+  const docker = [];
+  for (let repeat = 0; repeat < repeats; repeat++) {
+    const order = repeat % 2 ? ["default", "legacy"] as const : ["legacy", "default"] as const;
+    for (const mode of order) fresh[mode].push(await child(mode, repeat));
+    assert.deepEqual(fresh.default[repeat].baseline, fresh.legacy[repeat].baseline);
+    assert.deepEqual(fresh.default[repeat].proof, fresh.legacy[repeat].proof);
+    replay.push(await child("memoized replay", repeat));
+    if (process.env.SHADOWLSP_BENCH_DOCKER === "1") docker.push(await child("docker", repeat));
   }
-  let docker;
-  if (process.env.SHADOWLSP_BENCH_DOCKER === "1") {
-    const { baseline, evidence, ...timings } = await child("docker");
-    const empty = [];
-    for (let i = 0; i <= iterations; i++) {
-      const start = performance.now();
-      await exec("docker", ["run", "--rm", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
-        "--security-opt=no-new-privileges", "--user=65534:65534", "--pids-limit=64", "--memory=256m", "--cpus=1",
-        "node:24-bookworm-slim", "node", "-e", ""]);
-      if (i) empty.push(performance.now() - start);
-    }
-    const version = await exec("docker", ["version", "--format", "{{.Server.Version}}"]);
-    const image = await exec("docker", ["image", "inspect", "--format", "{{.Id}}", "node:24-bookworm-slim"]);
-    docker = { ...timings, dockerVersion: version.stdout.trim(), imageId: image.stdout.trim(), emptyContainerMs: stats(empty) };
-  }
-  console.log(JSON.stringify({ environment, builtIn, ...(docker ? { docker } : {}) }, null, 2));
+  const describe = (series: Awaited<ReturnType<typeof child>>[]) => {
+    const warm = series.flatMap(({ samples }) => samples.slice(1));
+    return {
+      openingMs: stats(series.map(({ openMs }) => openMs)),
+      firstValidationMs: stats(series.map(({ samples }) => samples[0].wall)),
+      openPlusFirstValidationMs: stats(series.map(({ openMs, samples }) => openMs + samples[0].wall)),
+      warmWallMs: stats(warm.map(({ wall }) => wall)),
+      warmOuterWindowsMs: stats(warm.map(({ beforeQueued, afterDone }) => beforeQueued + afterDone)),
+      batches: series.map(({ openMs, samples }) => ({ openMs, warmWallMs: stats(samples.slice(1).map(({ wall }) => wall)), samples })),
+    };
+  };
+  const legacy = describe(fresh.legacy);
+  const optimized = describe(fresh.default);
+  const sandbox = docker.length ? {
+    engine: (await exec("docker", ["version", "--format", "{{.Server.Version}}"])).stdout.trim(),
+    imageId: (await exec("docker", ["image", "inspect", "--format", "{{.Id}}", "node:24-bookworm-slim"])).stdout.trim(),
+    ...describe(docker),
+  } : undefined;
+  console.log(JSON.stringify({
+    environment, units: "ms", outlierPolicy: "Flag values above Q3 + 1.5 IQR; retain all samples in every statistic.",
+    equalWorkFreshPatches: { legacy, optimized, exactEvidenceParity: true, warmP50Speedup: round(legacy.warmWallMs.p50 / optimized.warmWallMs.p50) },
+    "memoized replay": describe(replay), docker: sandbox,
+  }, null, 2));
 }
 
-const mode = process.argv[2];
-if (mode === "docker" || modes.some((item) => item === mode)) {
-  console.log(JSON.stringify(await run(mode === "docker" ? "default" : mode as ValidationMode, mode === "docker")));
-} else {
-  await main();
-}
+const mode = modes.find((item) => item === process.argv[2]);
+if (mode) console.log(JSON.stringify(await run(mode, Number(process.argv[3]))));
+else await main();

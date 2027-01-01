@@ -36,9 +36,10 @@ function diff(before: string, after: string): string {
   ].join("\n");
 }
 
-export function builtInCandidates(checkoutSource: string): Candidate[] {
+export function builtInCandidates(checkoutSource: string, variant = 0): Candidate[] {
   const baseline = checkoutSource.replaceAll("\r\n", "\n");
-  const sizeFixed = baseline.replace("this.items.length.toString()", "this.items.length");
+  const adjustment = variant % 2 ? ` + (${variant} - ${variant})` : variant ? ` + ${variant}` : "";
+  const sizeFixed = baseline.replace("this.items.length.toString()", "this.items.length" + adjustment);
   const strict = sizeFixed.replace("return this.items.length;\n  }\n\n  dequeue", "return true;\n  }\n\n  dequeue")
     .replace("this.items.shift() ?? null", "this.items.shift()");
   const heuristic = sizeFixed.replace("return this.items.length;\n  }\n\n  dequeue",

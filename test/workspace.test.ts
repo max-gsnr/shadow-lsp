@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -93,6 +94,57 @@ test("empty selections and off-target patches are rejected without changing the 
   await assert.rejects(workspace.promoteCandidate(candidate, run), /Only a completed candidate/);
 });
 
+test("virtual and cached built-ins match native CLI results and retain live Git guards", async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-perf-test-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const workspace = await Workspace.open(runtime, "default");
+  const legacy = await Workspace.open(runtime, "legacy");
+  assert.deepEqual((await workspace.getMainWorkspaceStatus()).diagnostics, (await legacy.getMainWorkspaceStatus()).diagnostics);
+  const evidence = ({ candidateId, diagnostics, delta, tests }: CandidateEvent) => ({ candidateId, diagnostics, delta, tests });
+  const original = (await legacy.runCandidates(legacy.candidates)).results.map(evidence);
+  const controller = new AbortController();
+  const interrupted = await Workspace.open(runtime, "default");
+  await assert.rejects(interrupted.runCandidates(interrupted.candidates, (event) => {
+    if (event.candidateId === "b" && event.step === "running_tests") controller.abort(new Error("Cancel virtual worker"));
+  }, controller.signal), /Cancel virtual worker/);
+  const first = await workspace.runCandidates(workspace.candidates);
+  assert.deepEqual(first.results.map(evidence), original);
+  assert.ok(first.results.every((result) => result.strategy === "virtual"));
+  first.results[0].tests!.cases[0].name = "caller mutation";
+  const warm = await workspace.runCandidates(workspace.candidates);
+  assert.deepEqual(warm.results.map(evidence), original);
+  assert.ok(warm.results.every((result) => result.strategy === "cached"));
+  assert.deepEqual((await readdir(runtime)).filter((name) => name.startsWith("run-")), []);
+  const removedCheckout = join(runtime, "run-2147483647-abcdef");
+  await git(["worktree", "add", "--detach", removedCheckout, "HEAD"], workspace.main);
+  await rm(removedCheckout, { recursive: true });
+  assert.equal((await workspace.runCandidates(workspace.select(["a"]))).results[0].strategy, "cached");
+  assert.doesNotMatch(await git(["worktree", "list", "--porcelain"], workspace.main), /run-2147483647-abcdef/);
+  const untracked = join(workspace.main, "# first line might look like a header");
+  await writeFile(untracked, "local edit");
+  await assert.rejects(workspace.runCandidates(workspace.candidates), /uncommitted/);
+  await rm(untracked);
+  const changed = await workspace.runCandidates(workspace.candidates, (event) => {
+    if (event.candidateId === "a" && event.step === "done") {
+      writeFileSync(untracked, "during validation");
+    }
+  });
+  assert.equal(changed.mainUntouched, false);
+  await rm(untracked);
+
+  const testFile = "test/task-queue.test.mjs";
+  const contents = await readFile(join(workspace.main, testFile), "utf8");
+  await writeFile(join(workspace.main, testFile), contents + "\ntest('local suite addition', () => {});\n");
+  await git(["add", "--", testFile], workspace.main);
+  await git(["-c", "commit.gpgSign=false", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "-c", "core.hooksPath=/dev/null", "commit", "-m", "Alternate fixture"], workspace.main);
+  await git(["-c", "tag.gpgSign=false", "tag", "-f", "shadowlsp-baseline"], workspace.main);
+  const altered = await Workspace.open(runtime, "default");
+  const fallback = await altered.runCandidates(altered.select(["a"]));
+  assert.equal(fallback.results[0].strategy, undefined);
+  assert.equal(fallback.results[0].tests?.passed, 6);
+});
+
 test("a test suite that cannot import patched source fails validation and cannot promote", async (t) => {
   const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-suite-failure-"));
   t.after(() => rm(runtime, { recursive: true, force: true }));
@@ -133,6 +185,7 @@ test("custom TypeScript runs and promotes through the Docker sandbox", { skip: p
   const [candidate] = workspace.select([], workspace.candidates[0].patch);
   const run = await workspace.runCandidates([candidate]);
   assert.equal(run.results[0].step, "done", run.results[0].message);
+  assert.equal(run.results[0].strategy, undefined);
   assert.equal(run.results[0].delta?.errorDelta, -3);
   assert.equal(run.results[0].tests?.passed, 5);
   assert.equal(run.mainUntouched, true);

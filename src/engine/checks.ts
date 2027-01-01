@@ -139,6 +139,10 @@ function testFailureDetail(block: string, outputBeforeCase: string, cwd: string)
 
 export async function runTargetedTests(cwd: string, sandbox = false, signal?: AbortSignal) {
   const result = await check(cwd, sandbox, ["--test", "--test-reporter=tap", "test/task-queue.test.mjs"], signal);
+  return parseTargetedTests(result, cwd);
+}
+
+export function parseTargetedTests(result: { stdout: string; code: number }, cwd: string) {
   const rows = [...result.stdout.matchAll(/^(ok|not ok) \d+ - (.+)$/gm)];
   const cases = rows.map((row, index): { name: string; passed: boolean; detail?: string } => {
     const [, status, name] = row;

@@ -119,7 +119,8 @@ function renderCards() {
       renderControls();
     });
     choice.append(input, el("span", "mono", candidate.id === "custom" ? "CUSTOM" : "CANDIDATE " + candidate.id.toUpperCase()));
-    const status = pill(tone, testsFailed ? "Tests failed" : done ? "Complete" : failed ? "Error" : active ? labels[steps.indexOf(result.step)] : "Ready");
+    const phases = result?.strategy ? [labels[0], "Snapshot", ...labels.slice(2)] : labels;
+    const status = pill(tone, testsFailed ? "Tests failed" : done ? "Complete" : failed ? "Error" : active ? phases[steps.indexOf(result.step)] : "Ready");
     if (active) status.prepend(el("i", "spinner"));
     meta.append(choice, status);
     const metrics = el("div", "metrics");
@@ -135,12 +136,13 @@ function renderCards() {
       ? "DELTA VS " + (result.baseCommit === state.workspace.commit ? "MAIN " : "PREVIOUS MAIN ") + result.baseCommit.slice(0, 8)
       : "DIAGNOSTIC DELTA";
     metrics.append(el("div", "metric-label mono", deltaLabel), numbers, metricsBottom);
+    if (result?.strategy === "cached") metrics.append(el("div", "metric-label mono", "REUSED TRUSTED CHECKS"));
     const timeline = el("ol", "timeline");
     const phase = steps.indexOf(result?.step);
     for (let i = 1; i <= 4; i++) {
       const phaseItem = el("li", phase > i ? "complete" : phase === i ? "current" : "");
       const timing = result?.timings?.[timingKeys[i - 1]];
-      phaseItem.append(el("i"), el("span", "", labels[i]), el("code", "", timing !== undefined ? timing + "ms" : "—"));
+      phaseItem.append(el("i"), el("span", "", phases[i]), el("code", "", timing !== undefined ? timing + "ms" : "—"));
       timeline.append(phaseItem);
     }
     card.append(meta, el("h3", "", candidate.name), el("p", "description", candidate.description), metrics, timeline);
@@ -216,7 +218,7 @@ async function validate() {
         const message = JSON.parse(data);
         if (message.type === "candidate") {
           const { event } = message;
-          state.results.set(event.candidateId, { ...state.results.get(event.candidateId), ...event });
+          state.results.set(event.candidateId, { ...state.results.get(event.candidateId), ...event, strategy: event.strategy });
           renderCards();
         } else {
           stream.close();

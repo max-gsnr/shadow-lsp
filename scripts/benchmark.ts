@@ -125,6 +125,7 @@ async function main() {
     equalWorkFreshPatches: {
       legacy, optimized, exactEvidenceParity: true, pairedBatchP50Speedups,
       warmP50SpeedupRange: { min: Math.min(...pairedBatchP50Speedups), max: Math.max(...pairedBatchP50Speedups) },
+      speedupScope: "Machine- and schedule-dependent. Divide legacy by optimized warm p50 within each batch; the min/max is not a confidence interval.",
     },
     "memoized replay": describe(replay), docker: sandbox,
   }, null, 2));

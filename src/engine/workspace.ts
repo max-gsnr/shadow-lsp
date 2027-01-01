@@ -269,9 +269,9 @@ export class Workspace {
       return { results, baseCommit: status.commit, mainUntouched: after.clean && after.commit === status.commit };
     } finally {
       this.activeRuns--;
-      if (!this.activeRuns && this.shadow) {
+      if (!signal?.aborted && !this.activeRuns && this.shadow) {
         setImmediate(() => {
-          if (!this.activeRuns && !this.mutating) this.shadow?.replenish();
+          if (!signal?.aborted && !this.activeRuns && !this.mutating) this.shadow?.replenish();
         }).unref();
       }
     }
@@ -319,24 +319,31 @@ export class Workspace {
         return event("done", { diagnostics, tests, delta: diagnosticDelta(reference, diagnostics) });
       }
       event("creating_worktree");
-      const runTests = shadow.prepareTest(candidate.id, patch);
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      signal?.throwIfAborted();
-      event("applying_patch");
-      event("running_lsp");
-      const compilerStart = performance.now();
-      const diagnostics = shadow.diagnose(candidate.id, patch);
-      timings.lspMs = Math.round(performance.now() - compilerStart);
-      const delta = diagnosticDelta(reference, diagnostics);
-      signal?.throwIfAborted();
-      event("running_tests", { diagnostics, delta });
-      const testStart = performance.now();
-      const tests = await runTests(signal);
-      timings.testMs = Math.round(performance.now() - testStart);
-      signal?.throwIfAborted();
-      if (memoize && tests.cases.length === 5) this.trustedResults.set(candidate.id, structuredClone({ diagnostics, tests }));
-      timings.totalMs = Math.round(performance.now() - start);
-      return event("done", { diagnostics, tests, delta });
+      const runTests = shadow.prepareTest(candidate.id, patch, signal);
+      let dispatched = false;
+      try {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        signal?.throwIfAborted();
+        event("applying_patch");
+        event("running_lsp");
+        signal?.throwIfAborted();
+        const compilerStart = performance.now();
+        const diagnostics = shadow.diagnose(candidate.id, patch);
+        timings.lspMs = Math.round(performance.now() - compilerStart);
+        const delta = diagnosticDelta(reference, diagnostics);
+        signal?.throwIfAborted();
+        event("running_tests", { diagnostics, delta });
+        const testStart = performance.now();
+        dispatched = true;
+        const tests = await runTests();
+        timings.testMs = Math.round(performance.now() - testStart);
+        signal?.throwIfAborted();
+        if (memoize) this.trustedResults.set(candidate.id, structuredClone({ diagnostics, tests }));
+        timings.totalMs = Math.round(performance.now() - start);
+        return event("done", { diagnostics, tests, delta });
+      } finally {
+        if (!dispatched) await runTests.close();
+      }
     } catch (error) {
       if (!signal?.aborted) return this.runCandidate(candidate, baseCommit, reference, emit, signal);
       return event("error", { message: publicError(error) });

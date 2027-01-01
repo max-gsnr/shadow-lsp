@@ -4,8 +4,10 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { sourceFile } from "./candidates.ts";
-import { command, parseTargetedTests, targetedTestRows } from "./checks.ts";
+import { command } from "./checks.ts";
 import { virtualCompiler } from "./trusted-compiler.ts";
+import { collectTrustedTestEvents, readTrustedTestResult } from "./trusted-test-result.ts";
+import { TrustedWorkerPool } from "./trusted-worker-pool.ts";
 
 const testFile = "test/task-queue.test.mjs";
 const reviewedFiles = new Map([
@@ -31,7 +33,6 @@ const workerCode = [
   'const { parentPort } = require("node:worker_threads");',
   'const { registerHooks } = require("node:module");',
   'const { run } = require("node:test");',
-  'const { tap } = require("node:test/reporters");',
   'let job;',
   'registerHooks({ load(url, context, next) {',
   '  if (url === job?.sourceUrl) return { format: "module-typescript", source: job.source, shortCircuit: true };',
@@ -40,67 +41,70 @@ const workerCode = [
   '} });',
   'parentPort.once("message", (message) => {',
   '  job = message;',
-  '  const stream = run({ files: [job.testPath], isolation: "none" });',
-  '  stream.on("test:fail", () => { process.exitCode = 1; });',
-  '  stream.compose(tap).on("end", () => {',
-  '    parentPort.postMessage("complete");',
-  '    parentPort.close();',
-  '  }).pipe(process.stdout);',
+  ...collectTrustedTestEvents,
   '});',
 ].join("\n");
 
-function startWorker(onIdleExpiry = () => {}) {
+function startWorker(onIdleExpiry: () => void, onExit: () => void) {
   const env: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: "", NO_COLOR: "1" };
   delete env.NODE_TEST_CONTEXT;
   const worker = new Worker(workerCode, { eval: true, stdout: true, stderr: true, env, execArgv: [] });
   let exited = false;
-  let complete = false;
-  worker.once("message", (message) => { complete = message === "complete"; });
+  let dispatched = false;
+  let messages = 0;
+  let report: unknown;
+  worker.on("message", (message: unknown) => {
+    if (++messages === 1 && dispatched) report = message;
+  });
+  let termination: Promise<number> | undefined;
+  const dispose = () => exited ? Promise.resolve() : (termination ??= worker.terminate()).then(() => {});
   const idle = setTimeout(() => {
     onIdleExpiry();
-    void worker.terminate();
+    void dispose();
   }, 2500).unref();
   const finished = new Promise<number>((resolve, reject) => {
     worker.once("error", reject);
-    worker.once("exit", (code) => { clearTimeout(idle); exited = true; resolve(code); });
+    worker.once("exit", (code) => {
+      clearTimeout(idle);
+      exited = true;
+      onExit();
+      resolve(code);
+    });
   });
   void finished.catch(() => {});
   worker.unref();
   return {
-    available: () => !exited,
-    async run(cwd: string, test: string, source: string, signal?: AbortSignal) {
+    dispose,
+    lease() {
       clearTimeout(idle);
+      worker.ref();
+    },
+    async run(cwd: string, test: string, source: string, signal?: AbortSignal) {
       const timeout = AbortSignal.timeout(30_000);
       const cancellation = signal ? AbortSignal.any([timeout, signal]) : timeout;
-      const abort = () => { void worker.terminate(); };
+      const abort = () => { void dispose(); };
       const testPath = join(cwd, testFile);
-      let stdout = "";
-      worker.ref();
       cancellation.addEventListener("abort", abort, { once: true });
       try {
         cancellation.throwIfAborted();
-        worker.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+        worker.stdout.resume();
         worker.stderr.resume();
+        dispatched = true;
         worker.postMessage({ testPath, test, source, testUrl: pathToFileURL(testPath).href, sourceUrl: pathToFileURL(join(cwd, sourceFile)).href });
         const code = await finished;
         cancellation.throwIfAborted();
-        const rows = targetedTestRows(stdout);
-        const failures = rows.filter(([, status]) => status === "not ok").length;
-        const counts = [...stdout.matchAll(/^# (tests|pass|fail) (\d+)\r?$/gm)];
-        if (!complete || rows.length !== 5 || rows.some(([, , id], index) => id !== String(index + 1)) ||
-            !/^1\.\.5\r?$/m.test(stdout) || counts.length !== 3 ||
-            counts.some(([, key, count], index) => key !== ["tests", "pass", "fail"][index] ||
-              Number(count) !== [5, 5 - failures, failures][index]) || code !== (failures ? 1 : 0)) {
-          throw new Error("Virtual test worker exited unexpectedly");
-        }
-        return parseTargetedTests({ stdout, code }, cwd);
+        const result = code === 0 && messages === 1 ? readTrustedTestResult(report, cwd) : undefined;
+        if (!result) throw new Error("Virtual test worker exited unexpectedly");
+        return result;
       } finally {
         cancellation.removeEventListener("abort", abort);
-        await worker.terminate();
+        await dispose();
       }
     },
   };
 }
+
+const workers = new TrustedWorkerPool(3, startWorker);
 
 export async function openTrustedShadow(template: string, main: string, commit: string, patches: ReadonlyMap<string, string>, incremental: boolean) {
   const blobs = await Promise.all([...reviewedFiles].map(async ([path, expected]) => {
@@ -130,29 +134,9 @@ export async function openTrustedShadow(template: string, main: string, commit: 
     if (source === undefined) return;
     sources.set(id, source);
   }
-  const ready: ReturnType<typeof startWorker>[] = [];
   const reserve = { replenished: 0, leased: 0, idleExpired: 0 };
   let usedWorker = false;
-  function fillReserve() {
-    for (let i = ready.length - 1; i >= 0; i--) {
-      if (!ready[i].available()) ready.splice(i, 1);
-    }
-    while (ready.length < sources.size) {
-      try {
-        const spare = startWorker(() => {
-          const index = ready.indexOf(spare);
-          if (index !== -1) {
-            ready.splice(index, 1);
-            reserve.idleExpired++;
-          }
-        });
-        ready.push(spare);
-        reserve.replenished++;
-      } catch {
-        return;
-      }
-    }
-  }
+  const fillReserve = () => workers.fill(sources.size, () => reserve.replenished++, () => reserve.idleExpired++);
   if (incremental) fillReserve();
   const sourceFor = (id: string, patch?: string) => {
     const source = patch === undefined ? sources.get(id) : overlay(baseline, patch);
@@ -162,21 +146,45 @@ export async function openTrustedShadow(template: string, main: string, commit: 
   return {
     baseline: () => compile("baseline", baseline),
     diagnose: (id: string, patch?: string) => compile(id, sourceFor(id, patch)),
-    reserveStats: () => ({ ...reserve, idle: ready.filter((worker) => worker.available()).length }),
+    reserveStats: () => ({ ...reserve, ...workers.stats() }),
     replenish: () => {
       if (incremental && usedWorker) {
         usedWorker = false;
         fillReserve();
       }
     },
-    prepareTest: (id: string, patch?: string) => {
+    prepareTest: (id: string, patch?: string, signal?: AbortSignal) => {
       const source = sourceFor(id, patch);
       usedWorker = true;
-      let selected = ready.pop();
-      while (selected && !selected.available()) selected = ready.pop();
-      if (selected) reserve.leased++;
-      else selected = startWorker();
-      return (signal?: AbortSignal) => selected.run(template, test, source, signal);
+      const release = new AbortController();
+      const cancellation = signal ? AbortSignal.any([signal, release.signal]) : release.signal;
+      const pending = workers.lease(cancellation).then(({ worker, fromReserve }) => {
+        if (fromReserve) reserve.leased++;
+        const abort = () => { void worker.dispose(); };
+        cancellation.addEventListener("abort", abort, { once: true });
+        if (cancellation.aborted) abort();
+        return {
+          worker,
+          close: () => {
+            cancellation.removeEventListener("abort", abort);
+            return worker.dispose();
+          },
+        };
+      });
+      void pending.catch(() => {});
+      return Object.assign(async () => {
+        const { worker, close } = await pending;
+        try {
+          return await worker.run(template, test, source, cancellation);
+        } finally {
+          await close();
+        }
+      }, {
+        close: async () => {
+          release.abort();
+          await (await pending.catch(() => undefined))?.close();
+        },
+      });
     },
   };
 }

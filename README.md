@@ -46,9 +46,16 @@ Selected completed patch → main checkout → re-verify → commit
 
 On first use, the runner initializes `sample-template/` as a separate Git repository in `.shadow-lsp-runtime/sample-repo/`. The optimized runner checks the built-in patches against a reviewed immutable snapshot and can reuse matching results in the same server process. It accepts only a complete structured test result from a clean worker exit; invalid evidence triggers native validation without populating the cache. A process-wide limit of three live, single-use workers covers the idle reserve and active jobs. The main checkout is checked before and after every validation, including cache hits. Unrecognized input uses the worktree path; custom patches are never executed in a worker or cached and run only in Docker. Promotion reapplies the validated diff and rechecks main before committing; reset returns to the tagged baseline.
 
-Set `SHADOWLSP_LEGACY_RUNNER=1` to always use real worktrees and subprocesses. On the benchmark machine below, warm validation of three previously unseen built-in patches took **100.210 ms p50 / 131.434 ms p95** with the optimized runner and **2,219.596 ms p50 / 2,476.531 ms p95** with the legacy runner. Both executed the compiler and tests and produced identical evidence. **Memoized replay** took **12.492 ms p50** separately; it skips those checks. The speedup ratio is machine- and schedule-dependent. Run `SHADOWLSP_BENCH_IDLE_MS=125 SHADOWLSP_BENCH_DOCKER=1 npm run bench` to reproduce the workload and calculate your own paired ratios. These results do not generalize to arbitrary TypeScript projects or Docker custom patches.
+Set `SHADOWLSP_LEGACY_RUNNER=1` to always use real worktrees and subprocesses. In both captures below, warm validation of three previously unseen built-in patches ran the compiler and tests in both runners and produced identical evidence. Values are in ms (p50 / p95 / mean), with 125 ms between fresh requests.
 
-Benchmark machine: Intel(R) Xeon(R) Processor, 4 available logical CPUs, 16,760,627,200 bytes RAM, Ubuntu 22.04.5 LTS (Linux 6.8.0-1060-aws x64), Node 24.24.0, npm 11.21.3, TypeScript 5.9.3, Git 2.56.1, Docker Engine 29.10.0 with `node:24-bookworm-slim` image `sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202`. See [the performance decision log](PERFORMANCE_DECISION_LOG.md) for the methodology and limitations.
+| Warm workload | Project Xeon, 4 logical CPUs | Independent Round 4 reviewer Xeon, 8 logical CPUs |
+| --- | ---: | ---: |
+| Fresh legacy | 1742.883 / 3141.442 / 1889.390 | 1173.435 / 2043.097 / 1297.897 |
+| Fresh optimized | 81.700 / 119.997 / 88.002 | 69.971 / 104.311 / 75.515 |
+| Memoized replay (skips compiler and tests) | 11.093 / 17.619 / 12.020 | 12.549 / 23.892 / 13.733 |
+| Custom Docker (one candidate) | 2577.520 / 3025.322 / 2602.303 | 2833.905 / 5368.229 / 3110.654 |
+
+The project 4-CPU Xeon measured paired fresh warm p50 ratios of **18.727×, 20.971× and 22.856×**. The independent reviewer's 8-CPU Xeon measured **15.937–18.533×** across its three pairs. These are observations on those hosts and that schedule, not a general speedup range. Run `SHADOWLSP_BENCH_IDLE_MS=125 SHADOWLSP_BENCH_DOCKER=1 npm run bench` to reproduce the workload and calculate your own paired ratios. See [the performance decision log](PERFORMANCE_DECISION_LOG.md) for the exact environments, cold-start comparison, methodology and limitations.
 
 ## API
 

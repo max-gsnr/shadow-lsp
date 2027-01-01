@@ -115,6 +115,7 @@ async function main() {
   const legacy = describe(fresh.legacy);
   const optimized = describe(fresh.default);
   const pairedBatchP50Speedups = legacy.batches.map(({ warmWallMs }, index) => round(warmWallMs.p50 / optimized.batches[index].warmWallMs.p50));
+  const measurementHost = `${environment.cpu ?? "unidentified CPU"}, ${environment.availableParallelism} available logical CPUs`;
   const sandbox = docker.length ? {
     engine: (await exec("docker", ["version", "--format", "{{.Server.Version}}"])).stdout.trim(),
     imageId: (await exec("docker", ["image", "inspect", "--format", "{{.Id}}", "node:24-bookworm-slim"])).stdout.trim(),
@@ -124,8 +125,7 @@ async function main() {
     environment, units: "ms", outlierPolicy: "Flag values above Q3 + 1.5 IQR; retain all samples in every statistic.",
     equalWorkFreshPatches: {
       legacy, optimized, exactEvidenceParity: true, pairedBatchP50Speedups,
-      warmP50SpeedupRange: { min: Math.min(...pairedBatchP50Speedups), max: Math.max(...pairedBatchP50Speedups) },
-      speedupScope: "Machine- and schedule-dependent. Divide legacy by optimized warm p50 within each batch; the min/max is not a confidence interval.",
+      speedupScope: `Measured only on this host (${measurementHost}) with ${freshIdleMs} ms between requests. Each ratio is that batch's legacy warm p50 divided by its optimized warm p50.`,
     },
     "memoized replay": describe(replay), docker: sandbox,
   }, null, 2));

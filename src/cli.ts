@@ -26,7 +26,7 @@ async function main() {
     Candidate: candidates.find((candidate) => candidate.id === result.candidateId)?.name,
     Status: result.step,
     Diagnostics: result.delta ? formatDelta(result.delta.errorDelta, "error") + " / " + formatDelta(result.delta.warningDelta, "warning") : result.message,
-    Tests: result.tests ? result.tests.passed + "/" + (result.tests.passed + result.tests.failed) : "—",
+    Tests: result.tests ? result.tests.cases.filter((item) => item.passed).length + "/" + result.tests.cases.length : "—",
     Duration: result.timings?.totalMs + " ms",
   })));
   console.log(validation.mainUntouched ? "Main workspace stayed clean and untouched." : "Main workspace changed during validation.");

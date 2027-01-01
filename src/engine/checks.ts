@@ -95,8 +95,10 @@ export function diagnosticDelta(baseline: Diagnostic[], current: Diagnostic[]) {
 export async function runTargetedTests(cwd: string, sandbox = false) {
   const result = await check(cwd, sandbox, ["--test", "--test-reporter=tap", "test/task-queue.test.mjs"]);
   const cases = [...result.stdout.matchAll(/^(ok|not ok) \d+ - (.+)$/gm)].map(([, status, name]) => ({ name, passed: status === "ok" }));
-  if (!cases.length || result.code > 1 || (!result.code && cases.some((test) => !test.passed))) {
-    throw new Error(sandbox ? "Sandbox test runner failed. Check Docker and the node:24-bookworm-slim image." : result.stderr.trim() || "Test runner returned no reliable results");
+  const failures = cases.filter((test) => !test.passed).length;
+  if (result.code || failures || !cases.length) {
+    if (!failures) cases.push({ name: "Test runner did not complete successfully", passed: false });
+    return { passed: 0, failed: Math.max(1, failures), cases };
   }
-  return { passed: cases.filter((test) => test.passed).length, failed: cases.filter((test) => !test.passed).length, cases };
+  return { passed: cases.length, failed: 0, cases };
 }

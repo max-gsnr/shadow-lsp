@@ -221,8 +221,8 @@ export class Workspace {
   }
 
   async promoteCandidate(candidate: Candidate, validation: Validation) {
-    if (!validation.mainUntouched || !validation.results.some((item) => item.candidateId === candidate.id && item.step === "done")) {
-      throw new Error("Only a completed candidate from an unchanged workspace can be promoted");
+    if (!validation.mainUntouched || !validation.results.some((item) => item.candidateId === candidate.id && item.step === "done" && item.tests && !item.tests.failed)) {
+      throw new Error("Only a completed candidate that passed tests in an unchanged workspace can be promoted");
     }
     return this.updateMain(async () => {
       const status = await this.getMainWorkspaceStatus();
@@ -232,6 +232,7 @@ export class Workspace {
         await this.apply(candidate, this.main, join(temp, "candidate.patch"));
         const sandbox = candidate.id === customId;
         const [diagnostics, tests] = await Promise.all([diagnose(this.main, sandbox), runTargetedTests(this.main, sandbox)]);
+        if (tests.failed) throw new Error("Tests failed on main; promotion was rolled back");
         await Workspace.commit(this.main, "Promote " + candidate.name, candidate.id);
         this.current = { commit: await git(["rev-parse", "HEAD"], this.main), diagnostics };
         return { workspace: await this.getMainWorkspaceStatus(), tests, delta: diagnosticDelta(this.baseline, diagnostics) };

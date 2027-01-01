@@ -74,7 +74,8 @@ function renderCards() {
     const failed = result?.step === "error";
     const active = result && !done && !failed;
     const passed = done && !result.diagnostics.some((item) => item.severity === "error") && result.tests.failed === 0;
-    const tone = passed ? "good" : done ? "warn" : failed ? "bad" : active ? "live" : "muted";
+    const testsFailed = done && result.tests.failed > 0;
+    const tone = passed ? "good" : testsFailed || failed ? "bad" : done ? "warn" : active ? "live" : "muted";
     const card = el("article", "card " + (passed ? "card-good" : ""));
     const meta = el("div", "card-meta");
     const choice = el("label", "choice");
@@ -89,7 +90,7 @@ function renderCards() {
       renderControls();
     });
     choice.append(input, el("span", "mono", candidate.id === "custom" ? "CUSTOM" : "CANDIDATE " + candidate.id.toUpperCase()));
-    const status = pill(tone, done ? "Complete" : failed ? "Error" : active ? labels[steps.indexOf(result.step)] : "Ready");
+    const status = pill(tone, testsFailed ? "Tests failed" : done ? "Complete" : failed ? "Error" : active ? labels[steps.indexOf(result.step)] : "Ready");
     if (active) status.prepend(el("i", "spinner"));
     meta.append(choice, status);
     const metrics = el("div", "metrics");
@@ -99,7 +100,7 @@ function renderCards() {
     numbers.append(el("strong", "", delta ? signed(delta.errorDelta) : "—"), el("span", "", delta && Math.abs(delta.errorDelta) === 1 ? "error" : "errors"),
       el("b", "", "·"), el("strong", "", delta ? signed(delta.warningDelta) : "—"), el("span", "", "warnings"));
     const metricsBottom = el("div", "metrics-bottom");
-    metricsBottom.append(pill(result?.tests ? (result.tests.failed ? "warn" : "good") : "muted", result?.tests ? result.tests.passed + "/" + (result.tests.passed + result.tests.failed) + " tests passed" : "Tests pending"),
+    metricsBottom.append(pill(result?.tests ? (result.tests.failed ? "warn" : "good") : "muted", result?.tests ? result.tests.cases.filter((item) => item.passed).length + "/" + result.tests.cases.length + " cases passed" : "Tests pending"),
       el("code", "", result?.timings?.totalMs !== undefined ? (result.timings.totalMs / 1000).toFixed(2) + "s" : "—"));
     metrics.append(el("div", "metric-label mono", "DIAGNOSTIC DELTA"), numbers, metricsBottom);
     const timeline = el("ol", "timeline");
@@ -132,7 +133,8 @@ function renderCards() {
     card.append(panels);
     if (done) {
       const promote = el("button", passed ? "primary promote" : "secondary promote", "Promote to main workspace");
-      promote.disabled = state.busy || !state.unchanged || !state.workspace.untouched;
+      promote.disabled = testsFailed || state.busy || !state.unchanged || !state.workspace.untouched;
+      if (testsFailed) promote.title = "All tests must pass before promotion";
       promote.addEventListener("click", () => promoteCandidate(candidate));
       card.append(promote);
     }

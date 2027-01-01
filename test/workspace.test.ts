@@ -43,10 +43,13 @@ test("competing worktrees validate in parallel; promotion and reset update only 
   assert.deepEqual(await workspace.getMainWorkspaceStatus(), before);
   assert.deepEqual(validation.results.map((result) => [
     result.step, result.delta?.errorDelta, result.delta?.warningDelta, result.tests?.passed, result.tests?.failed,
-  ]), [["done", -3, 0, 5, 0], ["done", -1, 0, 4, 1], ["done", -3, 0, 4, 1]], validation.results.map((result) => result.message).filter(Boolean).join("; "));
+  ]), [["done", -3, 0, 5, 0], ["done", -1, 0, 0, 1], ["done", -3, 0, 0, 1]], validation.results.map((result) => result.message).filter(Boolean).join("; "));
+  assert.equal(validation.results[1].tests?.cases.filter((result) => result.passed).length, 4);
+  assert.equal(validation.results[2].tests?.cases.filter((result) => result.passed).length, 4);
   assert.equal(validation.results[1].delta?.newDiagnostics.length, 1);
   assert.equal(validation.results[2].tests?.cases.find((result) => !result.passed)?.name, "rejects new tasks at capacity");
   assert.equal((await git(["worktree", "list", "--porcelain"], workspace.main)).split("\n").filter((line) => line.startsWith("worktree ")).length, 1);
+  await assert.rejects(workspace.promoteCandidate(workspace.candidates[2], validation), /passed tests/);
 
   const promotion = await workspace.promoteCandidate(workspace.candidates[0], validation);
   assert.equal(promotion.workspace.promoted, "Strict Type-Safe Fix");
@@ -82,6 +85,22 @@ test("empty selections and off-target patches are rejected without changing the 
   assert.match(run.results[0].message ?? "", /may modify only src\/task-queue\.ts/);
   assert.equal(run.mainUntouched, true);
   await assert.rejects(workspace.promoteCandidate(candidate, run), /Only a completed candidate/);
+});
+
+test("a test suite that cannot import patched source fails validation and cannot promote", async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-suite-failure-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const workspace = await Workspace.open(runtime);
+  const candidate = { ...workspace.candidates[0], patch: [
+    "diff --git a/src/task-queue.ts b/src/task-queue.ts", "--- a/src/task-queue.ts", "+++ b/src/task-queue.ts",
+    "@@ -1,2 +1,2 @@", "-export class TaskQueue<T> {", "+class TaskQueue<T> {", "   private items: T[] = [];", "",
+  ].join("\n") };
+  const validation = await workspace.runCandidates([candidate]);
+  assert.equal(validation.results[0].tests?.passed, 0);
+  assert.equal(validation.results[0].tests?.failed, 1);
+  assert.deepEqual(validation.results[0].tests?.cases, [{ name: "test/task-queue.test.mjs", passed: false }]);
+  await assert.rejects(workspace.promoteCandidate(candidate, validation), /passed tests/);
+  assert.equal((await workspace.getMainWorkspaceStatus()).untouched, true);
 });
 
 test("reset restores the baseline even when the previous custom commit cannot be diagnosed", async (t) => {

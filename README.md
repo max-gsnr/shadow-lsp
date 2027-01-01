@@ -53,7 +53,7 @@ On first use, the runner initializes `sample-template/` as a separate Git reposi
 | `GET /api/status` | Main commit and cleanliness, baseline and current diagnostics, available candidates |
 | `POST /api/runs` | Start a run with `{"candidateIds":["a","b","c"]}`; optional `customPatch` is a unified diff |
 | `GET /api/runs/:runId/stream` | SSE candidate steps, diagnostic deltas, test results, and completion; replays earlier events |
-| `POST /api/runs/:runId/promote/:candidateId` | Promote a completed candidate and re-verify main |
+| `POST /api/runs/:runId/promote/:candidateId` | Promote a completed candidate that passed all tests and re-verify main |
 | `POST /api/reset` | Restore the generated main repository to the baseline |
 
 Send JSON on POST requests (an empty object for promote and reset). Run history is in memory; promoted commits persist in the generated repository.

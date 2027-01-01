@@ -16,20 +16,20 @@ Opening and the first validation are measured separately from warm validation, w
 
 Ubuntu 22.04.5 LTS, Linux 6.8.0-1060-aws x64; Intel(R) Xeon(R) Processor, 4 visible and available logical CPUs; 16,760,627,200 bytes of RAM; Node v24.24.0, npm 11.21.3, TypeScript 5.9.3, Git 2.56.1, Docker Engine 29.10.0. Docker image: `node:24-bookworm-slim`, `sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202`.
 
-**Equal work: 94.816 ms optimized vs. 1833.554 ms legacy warm p50** in the final Round 5 capture, across three paired batches with 125 ms between fresh requests in both arms (12 warm requests per batch). The complete evidence matched on every fresh iteration, and each optimized batch leased 39 one-shot workers including the cold run.
+**Equal work: 82.840 ms optimized vs. 1989.831 ms legacy warm p50** in the final Round 6 capture, across three paired batches with 125 ms between fresh requests in both arms (12 warm requests per batch). The complete evidence matched on every fresh iteration, and each optimized batch leased 39 one-shot workers including the cold run.
 
 | Path | Samples | Min | p50 | p95 | Mean | Max |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fresh legacy, warm | 36 | 1465.199 | 1833.554 | 2321.483 | 1884.457 | 2771.953 |
-| Fresh optimized, warm | 36 | 68.722 | 94.816 | 166.903 | 110.163 | 167.252 |
-| Fresh legacy, first validation | 3 | 1916.423 | 1947.537 | 3113.321 | 2325.760 | 3113.321 |
-| Fresh optimized, first validation | 3 | 118.068 | 133.119 | 208.299 | 153.162 | 208.299 |
-| Fresh legacy, startup to first result | 3 | 2900.719 | 2913.883 | 5100.531 | 3638.378 | 5100.531 |
-| Fresh optimized, startup to first result | 3 | 1089.146 | 1112.684 | 1330.765 | 1177.532 | 1330.765 |
-| Memoized replay, warm (not equal work) | 36 | 9.793 | 11.893 | 23.581 | 14.866 | 39.356 |
-| Custom Docker, warm (one candidate) | 36 | 2473.902 | 2854.309 | 4310.487 | 2939.544 | 4427.593 |
+| Fresh legacy, warm | 36 | 1584.283 | 1989.831 | 2821.325 | 2075.303 | 3084.777 |
+| Fresh optimized, warm | 36 | 73.817 | 82.840 | 125.541 | 86.896 | 126.746 |
+| Fresh legacy, first validation | 3 | 1752.944 | 2172.950 | 2272.442 | 2066.112 | 2272.442 |
+| Fresh optimized, first validation | 3 | 98.903 | 109.348 | 123.741 | 110.664 | 123.741 |
+| Fresh legacy, startup to first result | 3 | 2585.503 | 3315.071 | 3325.480 | 3075.351 | 3325.480 |
+| Fresh optimized, startup to first result | 3 | 1042.915 | 1125.472 | 1314.111 | 1160.833 | 1314.111 |
+| Memoized replay, warm (not equal work) | 36 | 10.330 | 11.481 | 16.945 | 12.305 | 19.650 |
+| Custom Docker, warm (one candidate) | 36 | 2492.083 | 2801.906 | 3109.305 | 2807.385 | 3158.021 |
 
-The warm latency rule flagged two legacy, one replay, five Docker, and no optimized samples; all remain included. Three cold samples show the observed range, not a reliable tail estimate. On the project’s 4-CPU Xeon host, paired fresh warm p50 ratios were 20.186×, 11.837× and 21.065×. Reaching 100× at those legacy batch baselines would require 17.533–18.761 ms fresh p50, versus 86.856–154.516 ms observed. The optimized outer windows measured 23.482 ms p50 and 27.557 ms mean across all warm samples; skipping all intervening work would change the operation. Compared with the earlier Round 4 project capture, optimized warm latency rose from 81.700/119.997/88.002 to 94.816/166.903/110.163 ms (p50/p95/mean). These separate captures are not a matched before/after test of the untracked-files guard and do not establish that the code change caused the difference or that nothing got slower.
+The warm latency rule flagged three legacy, four optimized, five replay and no Docker samples; all remain included. Three cold samples show the observed range, not a reliable tail estimate. On the project’s 4-CPU Xeon host, paired fresh warm p50 ratios were 25.029×, 25.016× and 23.239×. Reaching 100× at those legacy batch baselines would require 18.222–21.427 ms fresh p50, versus 78.413–85.609 ms observed. The optimized outer windows measured 19.830 ms p50 and 20.315 ms mean across all warm samples; skipping all intervening work would change the operation. The preceding Round 5 project capture measured optimized warm p50/p95/mean of 94.816/166.903/110.163 ms and startup p50 of 1112.684 ms. These are unmatched captures; they do not measure the causal cost of Git hardening or establish that nothing got slower.
 
 ### Independent Round 4 reviewer host — Intel Xeon, 8 logical CPUs
 
@@ -150,6 +150,47 @@ Warm medians and means improved; warm p95 did not. Startup-to-first-result p50 a
 | Reserve idle workers, 125 ms pause in both arms | 24 (23) | 83.234 / 95.053 / 109.782 / 96.637 / 121.777 | 63.884 / 74.303 / 86.624 / 74.423 / 87.716 |
 
 The supplied prototypes verified complete diagnostic, delta and test parity. **Earlier dispatch was rejected in PR #6:** it aims to hide test execution behind compilation, but it worsened the median and tail and alters the cancellation and event-ordering contract. **The idle reserve was adopted:** it targets time spent starting a worker after a request arrives. The local paired prototype cut warm p50 by 20.750 ms with 125 ms between requests. It shifts work into idle time and does not establish higher throughput or a speedup for back-to-back or concurrent requests. PR #6 capped only idle workers; PR #7 shares the budget across all live workers in the process. Idle workers are payload-free, unreferenced and expire after 2.5 seconds. Each worker receives at most one reviewed job. Replenishments, leases, idle expiries, remaining reserve and live size are recorded per benchmark batch.
+
+## Independent audit: Round 6 (PR #9)
+
+1. **Fixed — bootstrap cannot silently omit the shipped test.** The old `add --all` honored inherited ignores, so a global `*.mjs` rule left the fixture incomplete. Initialization now adds exactly the four manifest paths, including ignored files, before committing. It checks the root commit's exact regular-blob tree, the reviewed fixture digests and the matching Git blob IDs before creating the baseline tag. A missing or changed tree fails explicitly, including on recovery after an interrupted bootstrap. Already-tagged repos are not rewritten; the existing virtual manifest check still governs eligibility. An older incomplete generated repo should be backed up and replaced with a fresh runtime.
+2. **Fixed — portable compiled commands.** `npm ci && npm run build:dist` rebuilds `dist/` with rewritten relative imports, assets, fixture, lockfile, and only the compiled `start` and `cli` scripts. The fixture stays TypeScript because it is the input to the checks, not an application entrypoint. In a detached copy with its own `npm ci`, the compiled CLI completed A/B/C with 5/5, 4/5, 4/5 tests, reset restored the baseline, and the compiled server returned HTTP 200 from `/api/status` with `clean: true` and `untouched: true`.
+3. **Earlier test dispatch remains rejected.** The reviewer did not reproduce the 125 ms project-host timing increase: the earlier arm won 86/96 paired observations; the A/A control's second arm won 65/96 at the same schedule. The rejection rests on the reproduced behavioral change at both pre-dispatch cancellation points: 0 versus 3 posts, with zero live workers and zero cache entries in both arms after drain. Exact evidence on completed runs does not show cancellation equivalence.
+4. **The combined metadata query remains rejected.** The previously observed startup p50 increase did not reproduce: 1180.993 → 1159.242 ms in the reviewer's 16-pair capture; p95 was 1272.386 → 1308.498 ms with pre-query variation. Successful metadata matched across root, merge, detached, multiline, empty and non-UTF-8 cases; both missing-object paths failed closed, but unborn HEAD yielded different errors. There is no repeatable whole-startup benefit to offset that changed failure behavior.
+5. **Provenance.** The raw captures identify `sourceCommit` (the benchmark harness checkout; for cold comparisons, `before` and `after` identify the measured engine revisions). Reproduce the fresh benchmark from that revision for exact inputs. In a source archive without its own Git checkout, the main harness reports `null`; use a checkout to identify the measured source.
+
+The independent reviewer reran the PR #9 reference workload on an 8-CPU Xeon with the same 125 ms schedule and exact evidence parity. Warm p50/p95/mean (ms): fresh legacy **1240.143/2020.068/1309.651**, fresh optimized **68.996/115.949/74.540**, memoized replay **11.221/21.863/12.576**, and one custom Docker candidate **2649.298/4630.821/2781.198**. The within-batch ratios were **17.173×, 17.146× and 19.947×** on that host. No overstated claim was found; the review reproduced the workload and arithmetic, not the project-host point values.
+
+The Docker-enabled check passed all 24 tests. The reviewer protocol, load, and safeguard reruns returned 17 native fallbacks with exact parity and no cached results, `{"starts":99,"exits":99,"peak":3,"live":0}`, and unchanged custom Docker isolation and promotion rechecks. The original configuration probe encoded the missing-test bug as its expected result and assumed the default template created `.git/info/`. The rerun created that directory explicitly and expected the shipped test to be tracked and the virtual reserve enabled; ordinary global/local ignores still applied, system/global untracked suppression was still overridden, and the CRLF/SHA-256/signing profile matched native evidence and promoted unsigned. The separate guard probe also passed after its setup explicitly created `.git/info/`.
+
+### Clean-bootstrap shortcut: measured after hardening, not adopted
+
+The reviewer measured 12 → 8 Git processes and a 20.800 ms startup p50 improvement in 20 pairs against PR #9. Locally, `node scripts/audit-bootstrap.mjs` archives the hardened source in two arms and applies the equivalent shortcut only after successful initialization: directly verify the new commit against the shipped manifest before tagging it. Recovery and existing repos are unchanged in the prototype. The comparison alternates AB/BA over 20 fresh-process pairs, with system/global settings for template, SHA-256, hidden untracked files, ignored `*.mjs`, CRLF, and signing. It checks exact evidence, normalized status (ignoring timestamp-dependent generated commit IDs), identical subsequent Git arguments, and same-runtime reopen status. No observations were dropped.
+
+| Phase | Hardened current p50 / p95 / mean (ms) | Hardened prototype p50 / p95 / mean (ms) |
+| --- | ---: | ---: |
+| Open | 1218.906 / 1414.118 / 1266.232 | 1227.486 / 1435.941 / 1265.081 |
+| Status | 19.260 / 34.221 / 21.228 | 19.146 / 24.463 / 20.873 |
+| First validation | 120.446 / 177.990 / 130.165 | 111.218 / 141.372 / 117.171 |
+| Startup through first result | 1358.429 / 1561.000 / 1417.625 | 1374.738 / 1590.772 / 1403.125 |
+
+The prototype removed four first-open Git calls (**13 → 9**), preserved exact evidence and status, and won 11/20 startup pairs on the project 4-CPU Xeon. Mean startup fell by 14.500 ms but p50 and p95 rose. First-validation timing is downstream of the changed code. The result does not show a repeatable first-open or startup benefit after hardening, so the app keeps a single verified tag-creation/recovery path. See [raw observations](scripts/bootstrap-observations.json).
+
+### Engine Git call inventory and trust policy
+
+The bundled app and runtime Git configuration are trusted host input, not a sandbox. The wrapper scopes Git to its explicit checkout, drops ambient repo/index/object path and command-line config injection variables, disables replacement refs and external filesystem monitoring, and pins external attributes to none (system and global). It does **not** disable system or global configuration wholesale: Git still decides `safe.directory`, and ordinary ignore semantics are part of the workspace contract. Git's executable and operating system, local repository metadata/index, and host configuration remain trusted. Do not point the app at an untrusted existing runtime or run it under configuration that authorizes untrusted programs. Docker limits custom patch execution; it does not isolate host Git.
+
+| Git call | Pinned or verified | Intentionally trusted |
+| --- | --- | --- |
+| `init`, bootstrap `add` | Explicit branch and empty template; force-add only the manifest paths; independently verify the committed root tree. | Git object/ref storage format (including SHA-256), checkout conversion and local attrs; an incompatible staged fixture fails instead of becoming a baseline. |
+| `rev-parse`, `rev-list`, root `show`, `tag` | Named refs or HEAD, explicit tagged commit peeling, distinguish probe errors, single root and baseline subject plus manifest before creating/recovering tag; tag signing off. | Ref storage and ref-transaction hooks on tag; tagged runtimes remain trusted. |
+| `ls-tree` | Exact manifest entries, regular modes and blob IDs based on reviewed bytes; no virtual gitlinks or extra files. | Git's object store and read semantics. |
+| Short and porcelain v2 `status` | No optional locks; explicit untracked enumeration and submodule visibility; no stash or short-format branch header. Fast path verifies the exact baseline OID and rejects non-header records. Monitor, ignoreStat and untracked cache off. | Repository/global ignore and excludes, filesystem layout, index flags and filemode semantics; native inspection still relies on Git for submodules. |
+| File `show`, subject/body `log` | Explicit commit/path; explicit HEAD and metadata formats, UTF-8, no signatures, notes or decorations. | Git object lookup and normal commit decoding. |
+| `apply`, staged `diff` | Explicit matching/whitespace policy, NUL-delimited one-file numstat, indexed apply and a single verified regular-file modification record; no rename or external diff/text conversion in the check. | Checkout EOL and local attributes, file mode, index semantics and configured filters. |
+| Detached `worktree add`, forced `worktree remove`, `prune` | Explicit base/path, no add hooks, explicit forced removal and immediate prune under the app lock. | Git checkout, filter, submodule, and worktree metadata semantics. |
+| `commit` | Explicit identity and message, UTF-8, verbatim cleanup, no signing or hooks. | Git's index/commit mechanics; promotion rechecks the applied change on main. |
+| `reset --hard`, `restore` | Reset checks status under the lock and uses the baseline commit; rollback restores only the allowed path from HEAD. | Git's checkout/attribute and submodule policies; reset is not covered by the commit-scoped hook override. |
 
 ## Independent audit: Round 1 response
 

@@ -13,6 +13,8 @@ npm start
 
 Open **http://127.0.0.1:3000**, click **Run Shadow Validation**, and compare the candidates. Expand any card to inspect its diagnostics, test cases, or diff. Promote **Strict Type-Safe Fix**, then click **Reset Repo** to replay the run. To try a custom patch, copy a built-in unified diff, edit it, and save it in **Custom patch**.
 
+To build the compiled distribution, run `npm ci && npm run build:dist` from the source root. Copy or archive `dist/` as a unit. From the compiled root, run `npm ci` (including dev dependencies; the runner uses TypeScript), then `npm start`, `npm run cli -- run`, or `npm run cli -- --reset`. No TypeScript application entrypoint is needed; the sample fixture intentionally still contains TypeScript source.
+
 | Candidate | TypeScript delta | Targeted tests |
 | --- | --- | --- |
 | A — Strict Type-Safe Fix | −3 errors, +0 warnings | 5/5 pass |
@@ -48,14 +50,14 @@ On first use, the runner initializes `sample-template/` as a separate Git reposi
 
 Set `SHADOWLSP_LEGACY_RUNNER=1` to always use real worktrees and subprocesses. In both captures below, warm validation of three previously unseen built-in patches ran the compiler and tests in both runners and produced identical evidence. Values are in ms (p50 / p95 / mean), with 125 ms between fresh requests.
 
-| Warm workload | Project Xeon, 4 logical CPUs | Independent Round 4 reviewer Xeon, 8 logical CPUs |
+| Warm workload | Project Xeon, 4 logical CPUs | Independent Round 6 reviewer Xeon, 8 logical CPUs |
 | --- | ---: | ---: |
-| Fresh legacy | 1833.554 / 2321.483 / 1884.457 | 1173.435 / 2043.097 / 1297.897 |
-| Fresh optimized | 94.816 / 166.903 / 110.163 | 69.971 / 104.311 / 75.515 |
-| Memoized replay (skips compiler and tests) | 11.893 / 23.581 / 14.866 | 12.549 / 23.892 / 13.733 |
-| Custom Docker (one candidate) | 2854.309 / 4310.487 / 2939.544 | 2833.905 / 5368.229 / 3110.654 |
+| Fresh legacy | 1989.831 / 2821.325 / 2075.303 | 1240.143 / 2020.068 / 1309.651 |
+| Fresh optimized | 82.840 / 125.541 / 86.896 | 68.996 / 115.949 / 74.540 |
+| Memoized replay (skips compiler and tests) | 11.481 / 16.945 / 12.305 | 11.221 / 21.863 / 12.576 |
+| Custom Docker (one candidate) | 2801.906 / 3109.305 / 2807.385 | 2649.298 / 4630.821 / 2781.198 |
 
-The project 4-CPU Xeon measured paired fresh warm p50 ratios of **20.186×, 11.837× and 21.065×**. The independent reviewer's 8-CPU Xeon measured **15.937–18.533×** across its three Round 4 pairs. These are observations on those hosts and that schedule, not a general speedup range. Run `SHADOWLSP_BENCH_IDLE_MS=125 SHADOWLSP_BENCH_DOCKER=1 npm run bench` to reproduce the workload and calculate your own paired ratios. See [the performance decision log](PERFORMANCE_DECISION_LOG.md) for the exact environments, cold-start comparison, methodology and limitations.
+The project 4-CPU Xeon measured paired fresh warm p50 ratios of **25.029×, 25.016× and 23.239×**. The independent reviewer's 8-CPU Xeon measured **17.173×, 17.146× and 19.947×** on the pre-fix PR #9 baseline. These are observations on those hosts and that schedule, not a general speedup range. Run `SHADOWLSP_BENCH_IDLE_MS=125 SHADOWLSP_BENCH_DOCKER=1 npm run bench` to reproduce the workload and calculate your own paired ratios. See [the performance decision log](PERFORMANCE_DECISION_LOG.md) for the exact environments, Git trust policy, cold-start comparison, methodology and limitations.
 
 ## API
 

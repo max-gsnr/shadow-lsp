@@ -89,6 +89,7 @@ async function compare() {
     }
     const phases = ["open", "status", "first", "startup"] as const;
     console.log(JSON.stringify({
+      sourceCommit: (await exec("git", ["rev-parse", "--verify", "HEAD"], { cwd: repo })).stdout.trim(),
       machine: { cpu: cpus()[0]?.model, availableCpus: availableParallelism(), ramBytes: totalmem(), kernel: release(), node: process.version },
       before: arms[0].sha, after: arms[1].sha, pairs: count, exactEvidenceParity: true,
       unit: "ms", bootstrap: "10,000 paired resamples; 95% percentile interval for after minus before p95",

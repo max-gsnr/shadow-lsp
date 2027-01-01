@@ -80,6 +80,14 @@ async function child(mode: Mode, repeat: number): Promise<Awaited<ReturnType<typ
 }
 
 async function main() {
+  let sourceCommit: string | null = null;
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  try {
+    await readFile(join(root, ".git", "HEAD")).catch(() => readFile(join(root, ".git")));
+    sourceCommit = (await exec("git", ["rev-parse", "--verify", "HEAD"], { cwd: root })).stdout.trim();
+  } catch {
+    // Source archives can run benchmarks without Git metadata.
+  }
   const environment = {
     node: process.version, npm: process.env.npm_config_user_agent?.match(/\bnpm\/(\S+)/)?.[1],
     typescript: ts.version, git: execFileSync("git", ["--version"], { encoding: "utf8" }).trim(),
@@ -122,7 +130,7 @@ async function main() {
     ...describe(docker),
   } : undefined;
   console.log(JSON.stringify({
-    environment, units: "ms", outlierPolicy: "Flag values above Q3 + 1.5 IQR; retain all samples in every statistic.",
+    sourceCommit, environment, units: "ms", outlierPolicy: "Flag values above Q3 + 1.5 IQR; retain all samples in every statistic.",
     equalWorkFreshPatches: {
       legacy, optimized, exactEvidenceParity: true, pairedBatchP50Speedups,
       speedupScope: `Measured only on this host (${measurementHost}) with ${freshIdleMs} ms between requests. Each ratio is that batch's legacy warm p50 divided by its optimized warm p50.`,

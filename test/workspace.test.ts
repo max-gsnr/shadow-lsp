@@ -81,6 +81,22 @@ test("empty selections and off-target patches are rejected without changing the 
   await assert.rejects(workspace.promoteCandidate(candidate, run), /Only a completed candidate/);
 });
 
+test("reset restores the baseline even when the previous custom commit cannot be diagnosed", async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-offline-reset-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const workspace = await Workspace.open(runtime);
+  const before = await workspace.getMainWorkspaceStatus();
+  await git(["-c", "user.name=ShadowLSP", "-c", "user.email=demo@shadowlsp.local", "-c", "commit.gpgsign=false",
+    "commit", "--allow-empty", "-m", "Promote Custom Patch", "-m", "custom"], workspace.main);
+  const originalHost = process.env.DOCKER_HOST;
+  t.after(() => {
+    if (originalHost === undefined) delete process.env.DOCKER_HOST;
+    else process.env.DOCKER_HOST = originalHost;
+  });
+  process.env.DOCKER_HOST = "unix://" + join(runtime, "unavailable.sock");
+  assert.deepEqual(await workspace.resetMainWorkspace(), before);
+});
+
 test("custom TypeScript runs and promotes through the Docker sandbox", { skip: process.env.SHADOWLSP_TEST_DOCKER !== "1" }, async (t) => {
   const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-custom-test-"));
   t.after(() => rm(runtime, { recursive: true, force: true }));

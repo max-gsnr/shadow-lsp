@@ -234,8 +234,7 @@ export class Workspace {
 
   async resetMainWorkspace() {
     return this.updateMain(async () => {
-      const status = await this.getMainWorkspaceStatus();
-      if (!status.clean) throw new Error("Move or restore uncommitted files in the generated sample before resetting");
+      if (await this.worktreeStatus()) throw new Error("Move or restore uncommitted files in the generated sample before resetting");
       await git(["reset", "--hard", this.baselineCommit], this.main);
       await git(["worktree", "prune"], this.main);
       this.current = { commit: this.baselineCommit, diagnostics: this.baseline };

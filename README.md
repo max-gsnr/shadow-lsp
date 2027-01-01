@@ -32,6 +32,8 @@ npm run cli -- --reset
 
 The CLI and dashboard use the same runtime by default. Don't run CLI commands against the same runtime while a dashboard action is in flight. Use `SHADOWLSP_RUNTIME` to override the generated workspace location, and `PORT` / `HOST` to configure the HTTP listener.
 
+Non-loopback listeners require `SHADOWLSP_API_TOKEN`. When set, all POST requests require `Authorization: Bearer <token>`. Use an API client for authenticated mutations; the dashboard does not store a token. Leave the token unset for the default local dashboard.
+
 ## How it works
 
 ```text

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -20,6 +20,13 @@ class HttpError extends Error {
   }
 }
 
+const port = Number(process.env.PORT ?? "3000");
+const host = process.env.HOST ?? "127.0.0.1";
+const apiToken = process.env.SHADOWLSP_API_TOKEN;
+if (!["127.0.0.1", "localhost", "::1"].includes(host) && !apiToken?.trim()) {
+  throw new Error("SHADOWLSP_API_TOKEN is required when HOST is non-loopback");
+}
+const authorization = apiToken?.trim() ? Buffer.from("Bearer " + apiToken) : null;
 const workspace = await Workspace.open();
 const runs = new Map<string, Run>();
 const files: Record<string, [string, string]> = {
@@ -66,6 +73,13 @@ const server = createServer(async (req, res) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
   try {
+    if (req.method === "POST" && authorization) {
+      const provided = Buffer.from(req.headers.authorization ?? "");
+      if (provided.length !== authorization.length || !timingSafeEqual(provided, authorization)) {
+        res.setHeader("WWW-Authenticate", "Bearer");
+        throw new HttpError(401, "A valid bearer token is required");
+      }
+    }
     if (req.method === "GET" && path === "/api/status") {
       return send(res, 200, await workspace.getMainWorkspaceStatus());
     }
@@ -142,6 +156,4 @@ const server = createServer(async (req, res) => {
   }
 });
 
-const port = Number(process.env.PORT ?? "3000");
-const host = process.env.HOST ?? "127.0.0.1";
 server.listen(port, host, () => console.log("ShadowLSP listening on http://" + host + ":" + port));

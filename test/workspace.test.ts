@@ -168,6 +168,31 @@ test("virtual and cached built-ins match native CLI results and retain live Git 
   assert.equal(fallback.results[0].tests?.passed, 6);
 });
 
+test("workspace guards detect untracked files even when Git hides them by default", async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-untracked-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const workspace = await Workspace.open(runtime, "default");
+  const legacy = await Workspace.open(runtime, "legacy");
+  const selected = workspace.select(["a"]);
+  await git(["config", "--local", "status.showUntrackedFiles", "no"], workspace.main);
+  const validation = await workspace.runCandidates(selected);
+  const untracked = join(workspace.main, "untracked.txt");
+  await writeFile(untracked, "local edit");
+  assert.equal(await git(["status", "--short"], workspace.main), "");
+  assert.equal((await workspace.getMainWorkspaceStatus()).clean, false);
+  await assert.rejects(workspace.runCandidates(selected), /uncommitted/);
+  await assert.rejects(legacy.runCandidates(selected), /uncommitted/);
+  await assert.rejects(workspace.promoteCandidate(selected[0], validation), /Main workspace changed/);
+  await assert.rejects(workspace.resetMainWorkspace(), /uncommitted/);
+  await rm(untracked);
+  assert.equal((await workspace.getMainWorkspaceStatus()).clean, true);
+  const replay = await workspace.runCandidates(selected, ({ step }) => {
+    if (step === "done") writeFileSync(untracked, "created during validation");
+  });
+  assert.equal(replay.results[0].strategy, "cached");
+  assert.equal(replay.mainUntouched, false);
+});
+
 test("partial worker TAP falls back to native and cannot populate the replay cache", async (t) => {
   const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-partial-tap-"));
   t.after(() => rm(runtime, { recursive: true, force: true }));

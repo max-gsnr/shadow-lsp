@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const projectRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -65,7 +65,7 @@ export function parseDiagnostics(output: string): Diagnostic[] {
 }
 
 export async function diagnose(cwd: string, sandbox = false) {
-  const tsc = join(sandbox ? "/tools" : dependencies, "typescript", "bin", "tsc");
+  const tsc = sandbox ? posix.join("/tools", "typescript", "bin", "tsc") : join(dependencies, "typescript", "bin", "tsc");
   const result = await check(cwd, sandbox, [tsc, "--noEmit", "--pretty", "false", "--project", "tsconfig.json"]);
   const diagnostics = parseDiagnostics(result.stdout);
   if (result.code && !diagnostics.length) throw new Error(sandbox ? "Sandbox compiler failed. Check Docker and the node:24-bookworm-slim image." : result.stderr.trim() || "TypeScript compiler failed");

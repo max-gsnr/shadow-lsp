@@ -6,12 +6,29 @@ import { fileURLToPath } from "node:url";
 export const projectRoot = fileURLToPath(new URL("../../", import.meta.url));
 const dependencies = join(projectRoot, "node_modules");
 const image = "node:24-bookworm-slim";
+export const dockerRequired = "Custom patches require Docker. Start Docker and run: docker pull " + image + ". Built-in candidates do not need Docker.";
 
-export async function command(executable: string, args: string[], cwd: string, timeout = 30_000) {
+export async function dockerAvailable() {
+  try {
+    return (await command("docker", ["image", "inspect", image], projectRoot, 4_000)).code === 0;
+  } catch {
+    return false;
+  }
+}
+
+export function publicError(value: unknown, cwd?: string) {
+  let message = String(value instanceof Error ? value.message : value);
+  for (const prefix of [cwd, process.env.SHADOWLSP_RUNTIME, projectRoot]) {
+    if (prefix) message = message.replaceAll(prefix.replace(/[\\/]$/, "") + (prefix.includes("\\") ? "\\" : "/"), "");
+  }
+  return message.replace(/(?<![\w.\\/-])(?:file:\/\/)?(?:[a-z]:[\\/]|\/)(?:[^\s'"<>:;\\/]+[\\/])+([^\s'"<>:;\\/]+)/gi, "$1");
+}
+
+export async function command(executable: string, args: string[], cwd: string, timeout = 30_000, signal?: AbortSignal) {
   const env: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: "", NO_COLOR: "1" };
   delete env.NODE_TEST_CONTEXT;
   return new Promise<{ stdout: string; stderr: string; code: number }>((resolve, reject) => {
-    execFile(executable, args, { cwd, timeout, maxBuffer: 1024 * 1024, env }, (error, stdout, stderr) => {
+    execFile(executable, args, { cwd, timeout, maxBuffer: 1024 * 1024, env, signal }, (error, stdout, stderr) => {
       if (!error) return resolve({ stdout, stderr, code: 0 });
       if (typeof error.code !== "number") return reject(error);
       resolve({ stdout, stderr, code: error.code });
@@ -25,8 +42,9 @@ export async function git(args: string[], cwd: string) {
   return result.stdout.trim();
 }
 
-async function check(cwd: string, sandbox: boolean, args: string[]) {
-  if (!sandbox) return command(process.execPath, args, cwd);
+async function check(cwd: string, sandbox: boolean, args: string[], signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  if (!sandbox) return command(process.execPath, args, cwd, 30_000, signal);
   const name = "shadowlsp-" + randomUUID();
   try {
     return await command("docker", [
@@ -36,7 +54,7 @@ async function check(cwd: string, sandbox: boolean, args: string[]) {
       "--mount", "type=bind,source=" + cwd + ",target=/workspace,readonly",
       "--mount", "type=bind,source=" + dependencies + ",target=/tools,readonly",
       "--workdir=/workspace", image, "node", ...args,
-    ], projectRoot, 20_000);
+    ], projectRoot, 20_000, signal);
   } finally {
     await command("docker", ["rm", "-f", name], projectRoot, 5_000).catch(() => undefined);
   }
@@ -64,11 +82,15 @@ export function parseDiagnostics(output: string): Diagnostic[] {
   return diagnostics;
 }
 
-export async function diagnose(cwd: string, sandbox = false) {
+export async function diagnose(cwd: string, sandbox = false, signal?: AbortSignal) {
   const tsc = sandbox ? posix.join("/tools", "typescript", "bin", "tsc") : join(dependencies, "typescript", "bin", "tsc");
-  const result = await check(cwd, sandbox, [tsc, "--noEmit", "--pretty", "false", "--project", "tsconfig.json"]);
-  const diagnostics = parseDiagnostics(result.stdout);
-  if (result.code && !diagnostics.length) throw new Error(sandbox ? "Sandbox compiler failed. Check Docker and the node:24-bookworm-slim image." : result.stderr.trim() || "TypeScript compiler failed");
+  const result = await check(cwd, sandbox, [tsc, "--noEmit", "--pretty", "false", "--project", "tsconfig.json"], signal);
+  const diagnostics = parseDiagnostics(result.stdout).map((item) => ({
+    ...item,
+    file: publicError(item.file),
+    message: publicError(item.message, cwd),
+  }));
+  if (result.code && !diagnostics.length) throw new Error(sandbox ? "Sandbox compiler failed. " + dockerRequired : publicError(result.stderr.trim(), cwd) || "TypeScript compiler failed");
   return diagnostics;
 }
 
@@ -92,9 +114,22 @@ export function diagnosticDelta(baseline: Diagnostic[], current: Diagnostic[]) {
   };
 }
 
-export async function runTargetedTests(cwd: string, sandbox = false) {
-  const result = await check(cwd, sandbox, ["--test", "--test-reporter=tap", "test/task-queue.test.mjs"]);
-  const cases = [...result.stdout.matchAll(/^(ok|not ok) \d+ - (.+)$/gm)].map(([, status, name]) => ({ name, passed: status === "ok" }));
+export async function runTargetedTests(cwd: string, sandbox = false, signal?: AbortSignal) {
+  const result = await check(cwd, sandbox, ["--test", "--test-reporter=tap", "test/task-queue.test.mjs"], signal);
+  const rows = [...result.stdout.matchAll(/^(ok|not ok) \d+ - (.+)$/gm)];
+  const cases = rows.map((row, index): { name: string; passed: boolean; detail?: string } => {
+    const [, status, name] = row;
+    const passed = status === "ok";
+    if (passed) return { name: publicError(name), passed };
+    const block = result.stdout.slice(row.index + row[0].length, rows[index + 1]?.index);
+    const details = [...block.matchAll(/^  (error|expected|actual|operator): (?![|>])(.+)$/gm)]
+      .map(([, key, value]) => key + ": " + publicError(value, cwd));
+    const multiline = /^  error: [|>][-+]?\n((?:    [^\n]*\n)+)/m.exec(block)?.[1];
+    if (multiline) details.unshift("error: " + publicError(multiline.trim().slice(0, 2048), cwd));
+    const runtimeError = /^# (?:\w*Error): .+$/m.exec(result.stdout)?.[0].slice(2);
+    if (runtimeError && !details.some((item) => item.startsWith("expected:"))) details.unshift(publicError(runtimeError, cwd));
+    return { name: publicError(name), passed, detail: details.length ? details.join("\n") : "The test did not pass." };
+  });
   const failures = cases.filter((test) => !test.passed).length;
   if (result.code || failures || !cases.length) {
     if (!failures) cases.push({ name: "Test runner did not complete successfully", passed: false });

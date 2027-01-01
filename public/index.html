@@ -62,9 +62,12 @@
     <form id="custom-form">
       <div class="eyebrow">ADD CANDIDATE</div><h2>Custom unified diff</h2>
       <p>Changes may edit only <code>src/task-queue.ts</code>. Custom patches run in Docker with networking disabled.</p>
+      <p id="docker-status" class="pill muted"></p>
+      <div class="actions"><button type="button" id="starter-patch" class="secondary">Load starter diff</button></div>
       <label for="patch">Unified diff</label>
-      <textarea id="patch" placeholder="diff --git a/src/task-queue.ts b/src/task-queue.ts" spellcheck="false" required maxlength="32768"></textarea>
-      <div class="actions"><button type="submit" class="primary">Save patch</button><button type="button" id="close-custom" class="secondary">Cancel</button><button type="button" id="remove-custom" class="ghost" hidden>Remove patch</button></div>
+      <textarea id="patch" placeholder="diff --git a/src/task-queue.ts b/src/task-queue.ts" spellcheck="false" required aria-describedby="patch-error"></textarea>
+      <p id="patch-error" class="card-error" role="alert" hidden></p>
+      <div class="actions"><button type="submit" class="primary">Save patch</button><button type="button" id="close-custom" class="secondary">Cancel</button><button type="button" id="remove-custom" class="ghost" hidden>Delete saved patch</button></div>
     </form>
   </dialog>
 </body>

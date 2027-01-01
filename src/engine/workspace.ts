@@ -5,9 +5,10 @@ import type { Candidate } from "./candidates.ts";
 import { command, diagnose, diagnosticDelta, git, projectRoot, publicError, runTargetedTests } from "./checks.ts";
 import type { Diagnostic } from "./checks.ts";
 import { removeShadow, sweepShadows, withRepoLock } from "./repo-lock.ts";
+import type { openTrustedShadow } from "./trusted-shadow.ts";
 
 export type Step = "queued" | "creating_worktree" | "applying_patch" | "running_lsp" | "running_tests" | "done" | "error";
-type Timings = { worktreeMs: number; patchMs: number; lspMs: number; testMs: number; totalMs: number };
+type Timings = { worktreeMs: number; patchMs: number; lspMs: number; testMs: number; cleanupMs: number; totalMs: number };
 type TestResults = Awaited<ReturnType<typeof runTargetedTests>>;
 type Delta = ReturnType<typeof diagnosticDelta>;
 
@@ -15,6 +16,7 @@ export interface CandidateEvent {
   candidateId: string;
   step: Step;
   baseCommit?: string;
+  strategy?: "virtual" | "cached";
   timings?: Partial<Timings>;
   diagnostics?: Diagnostic[];
   delta?: Delta;
@@ -34,6 +36,8 @@ export const maxPatchBytes = 32_768;
 const baselineTag = "shadowlsp-baseline";
 const baselineSubject = "Baseline sample workspace";
 const unsigned = ["-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"];
+export type ValidationMode = "legacy" | "compiler" | "virtual" | "cache" | "default";
+type Shadow = NonNullable<Awaited<ReturnType<typeof openTrustedShadow>>>;
 
 export class Workspace {
   readonly root: string;
@@ -45,25 +49,31 @@ export class Workspace {
   private mutating = false;
   private pendingCleanup = new Set<string>();
   private current: { commit: string; diagnostics: Diagnostic[] };
+  private readonly builtInPatches: ReadonlyMap<string, string>;
+  private readonly mode: ValidationMode;
+  private shadow?: Shadow;
+  private readonly trustedResults = new Map<string, { diagnostics: Diagnostic[]; tests: TestResults }>();
 
-  private constructor(root: string, candidates: Candidate[], baseline: Diagnostic[], baselineCommit: string) {
+  private constructor(root: string, candidates: Candidate[], baseline: Diagnostic[], baselineCommit: string, mode: ValidationMode) {
     this.root = root;
+    this.mode = mode;
     this.main = join(root, "sample-repo");
     this.candidates = candidates;
+    this.builtInPatches = new Map(candidates.map(({ id, patch }) => [id, patch]));
     this.baseline = baseline;
     this.baselineCommit = baselineCommit;
     this.current = { commit: baselineCommit, diagnostics: baseline };
   }
 
-  static async open(runtime = process.env.SHADOWLSP_RUNTIME ?? join(projectRoot, ".shadow-lsp-runtime")) {
+  static async open(runtime = process.env.SHADOWLSP_RUNTIME ?? join(projectRoot, ".shadow-lsp-runtime"), mode: ValidationMode = process.env.SHADOWLSP_LEGACY_RUNNER === "1" ? "legacy" : "default") {
     const root = resolve(runtime);
     const template = join(projectRoot, "sample-template");
     const main = join(root, "sample-repo");
     await mkdir(root, { recursive: true });
-    return withRepoLock(root, () => Workspace.initialize(root, main, template));
+    return withRepoLock(root, () => Workspace.initialize(root, main, template, mode));
   }
 
-  private static async initialize(root: string, main: string, template: string) {
+  private static async initialize(root: string, main: string, template: string, mode: ValidationMode) {
     await mkdir(main, { recursive: true });
     try {
       await access(join(main, ".git"));
@@ -87,9 +97,14 @@ export class Workspace {
     const commit = await git(["rev-parse", "--verify", tagRef + "^{commit}"], main);
     await sweepShadows(root, main);
     const baselineSource = await readFile(join(template, sourceFile), "utf8");
-    const workspace = new Workspace(root, builtInCandidates(baselineSource), [], commit);
+    const workspace = new Workspace(root, builtInCandidates(baselineSource), [], commit, mode);
     const head = await git(["rev-parse", "HEAD"], main);
-    if (head === commit && !await workspace.worktreeStatus()) {
+    if (mode !== "legacy" && mode !== "compiler") {
+      workspace.shadow = await (await import("./trusted-shadow.ts")).openTrustedShadow(template, main, commit, workspace.builtInPatches, mode === "default");
+    }
+    if (workspace.shadow) {
+      workspace.baseline = workspace.shadow.baseline();
+    } else if (head === commit && !await workspace.worktreeStatus()) {
       workspace.baseline = await diagnose(main);
     } else {
       const directory = await mkdtemp(join(root, "baseline-"));
@@ -170,26 +185,44 @@ export class Workspace {
     return selected;
   }
 
+  private async validationBase(fast: boolean) {
+    if (fast) {
+      const output = await git(["--no-optional-locks", "status", "--porcelain=v2", "--branch"], this.main);
+      const lines = output.split("\n");
+      const commit = /^# branch\.oid ([a-f0-9]{40}|[a-f0-9]{64})$/.exec(lines[0])?.[1];
+      if (commit === this.baselineCommit) {
+        return { commit, clean: lines.every((line) => line.startsWith("# ")), diagnostics: this.baseline };
+      }
+    }
+    return this.readMainWorkspaceStatus();
+  }
+
   async runCandidates(candidates: Candidate[], emit: (event: CandidateEvent) => void = () => {}, signal?: AbortSignal): Promise<Validation> {
     signal?.throwIfAborted();
     if (this.mutating) throw new Error("Workspace is being updated");
     this.activeRuns++;
     try {
+      const selected = candidates.map((candidate) => ({ ...candidate }));
+      const virtual = Boolean(this.shadow && selected.every((candidate) => this.isBuiltIn(candidate)));
+      const fast = virtual && this.mode === "default";
       const status = await withRepoLock(this.root, async () => {
-        await this.sweep();
-        return this.readMainWorkspaceStatus();
+        await this.sweep(!fast);
+        return this.validationBase(fast);
       });
       signal?.throwIfAborted();
       if (!status.clean) throw new Error("Restore the uncommitted changes before validating candidates");
-      if (status.commit !== this.baselineCommit && candidates.some((candidate) => candidate.id !== customId)) {
+      if (status.commit !== this.baselineCommit && selected.some((candidate) => candidate.id !== customId)) {
         throw new Error("Reset to the clean baseline before validating built-in candidates, or use a custom patch against current main");
       }
       const reference = status.diagnostics;
       if (!reference) throw new Error("Current main diagnostics are unavailable. Check Docker or reset the workspace.");
-      for (const candidate of candidates) emit({ candidateId: candidate.id, step: "queued" });
-      const results = await Promise.all(candidates.map((candidate) => this.runCandidate(candidate, status.commit, reference, emit, signal)));
+      for (const candidate of selected) emit({ candidateId: candidate.id, step: "queued", baseCommit: status.commit });
+      const results = await Promise.all(selected.map((candidate) =>
+        virtual && this.shadow
+          ? this.runVirtual(this.shadow, candidate, status.commit, reference, emit, signal)
+          : this.runCandidate(candidate, status.commit, reference, emit, signal)));
       signal?.throwIfAborted();
-      const after = await this.getMainWorkspaceStatus();
+      const after = await withRepoLock(this.root, () => this.validationBase(fast));
       return { results, baseCommit: status.commit, mainUntouched: after.clean && after.commit === status.commit };
     } finally {
       this.activeRuns--;
@@ -211,6 +244,52 @@ export class Workspace {
     const changed = await git(["diff", "--cached", "--raw", "--"], cwd);
     if (!changed.startsWith(":100644 100644 ") || !changed.endsWith("\t" + sourceFile) || !changed.includes(" M\t")) {
       throw new Error("The patch must edit the existing source file without changing its mode");
+    }
+  }
+
+  private isBuiltIn(candidate: Candidate) {
+    return this.builtInPatches.get(candidate.id) === candidate.patch;
+  }
+
+  private async runVirtual(shadow: Shadow, candidate: Candidate, baseCommit: string, reference: Diagnostic[], emit: (event: CandidateEvent) => void, signal?: AbortSignal): Promise<CandidateEvent> {
+    const start = performance.now();
+    const memoize = this.mode === "cache" || this.mode === "default";
+    const cached = this.trustedResults.get(candidate.id);
+    const strategy = cached ? "cached" : "virtual";
+    const timings: Partial<Timings> = { worktreeMs: 0, patchMs: 0, cleanupMs: 0 };
+    const event = (step: Step, data: Partial<CandidateEvent> = {}) => {
+      const result = { candidateId: candidate.id, baseCommit, strategy, step, timings: { ...timings }, ...data } as const;
+      emit(structuredClone(result));
+      return result;
+    };
+    try {
+      signal?.throwIfAborted();
+      if (cached) {
+        const { diagnostics, tests } = structuredClone(cached);
+        timings.totalMs = Math.round(performance.now() - start);
+        return event("done", { diagnostics, tests, delta: diagnosticDelta(reference, diagnostics) });
+      }
+      event("creating_worktree");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      signal?.throwIfAborted();
+      event("applying_patch");
+      event("running_lsp");
+      const compilerStart = performance.now();
+      const diagnostics = shadow.diagnose(candidate.id);
+      timings.lspMs = Math.round(performance.now() - compilerStart);
+      const delta = diagnosticDelta(reference, diagnostics);
+      signal?.throwIfAborted();
+      event("running_tests", { diagnostics, delta });
+      const testStart = performance.now();
+      const tests = await shadow.test(candidate.id, signal);
+      timings.testMs = Math.round(performance.now() - testStart);
+      signal?.throwIfAborted();
+      if (memoize && tests.cases.length === 5) this.trustedResults.set(candidate.id, structuredClone({ diagnostics, tests }));
+      timings.totalMs = Math.round(performance.now() - start);
+      return event("done", { diagnostics, tests, delta });
+    } catch (error) {
+      if (!signal?.aborted) return this.runCandidate(candidate, baseCommit, reference, emit, signal);
+      return event("error", { message: publicError(error) });
     }
   }
 
@@ -243,7 +322,9 @@ export class Workspace {
       step("running_lsp");
       phase = performance.now();
       const sandbox = candidate.id === customId;
-      const diagnostics = await diagnose(worktree, sandbox, signal);
+      const diagnostics = this.mode === "compiler" && !sandbox && this.isBuiltIn(candidate)
+        ? (await import("./trusted-compiler.ts")).diagnoseTrusted(worktree)
+        : await diagnose(worktree, sandbox, signal);
       const delta = diagnosticDelta(reference, diagnostics);
       timings.lspMs = Math.round(performance.now() - phase);
       step("running_tests", { diagnostics, delta });
@@ -254,6 +335,7 @@ export class Workspace {
     } catch (error) {
       result = { candidateId: candidate.id, step: "error", message: publicError(error, this.root) };
     } finally {
+      const cleanupStart = performance.now();
       try {
         const directory = temp;
         if (directory) await withRepoLock(this.root, () => removeShadow(this.main, directory));
@@ -261,12 +343,13 @@ export class Workspace {
         if (temp) this.pendingCleanup.add(temp);
         result.cleanupWarning = "Shadow worktree cleanup is pending. Reset or restart to retry.";
       }
+      timings.cleanupMs = performance.now() - cleanupStart;
     }
     timings.totalMs = Math.round(performance.now() - start);
     return step(result.step, { ...result, timings });
   }
 
-  private async sweep() {
+  private async sweep(prune = true) {
     for (const directory of this.pendingCleanup) {
       try {
         await removeShadow(this.main, directory);
@@ -275,7 +358,7 @@ export class Workspace {
         continue;
       }
     }
-    await sweepShadows(this.root, this.main);
+    await sweepShadows(this.root, this.main, prune);
   }
 
   private async updateMain<T>(operation: () => Promise<T>) {

@@ -1,6 +1,6 @@
 # ShadowLSP
 
-ShadowLSP compares candidate patches to a real TypeScript baseline in parallel Git worktrees. The browser inspector streams compiler and targeted test results. Only an explicit promotion changes the generated main workspace.
+ShadowLSP compares candidate patches to a real TypeScript baseline. The browser inspector streams compiler and targeted test results. Only an explicit promotion changes the generated main workspace.
 
 ## Quickstart
 
@@ -38,14 +38,15 @@ Non-loopback listeners require `SHADOWLSP_API_TOKEN`. When set, all POST request
 ## How it works
 
 ```text
-                         ┌─ detached worktree A → tsc → node:test ─┐
-Sample repo @ baseline ──┼─ detached worktree B → tsc → node:test ─┼─ CLI / SSE
-                         └─ detached worktree C → tsc → node:test ─┘
-                                          optional custom → Docker
+Reviewed built-in snapshot → virtual compiler + isolated Node workers ─┐
+                   same immutable inputs → in-process cached evidence ──┼─ CLI / SSE
+Custom patch → detached worktree → Docker → tsc + node:test ─────────────┘
 Selected completed patch → main checkout → re-verify → commit
 ```
 
-On first use, the runner initializes `sample-template/` as a separate Git repository in `.shadow-lsp-runtime/sample-repo/`. Each candidate checks out the baseline commit, applies its unified diff, and compares compiler diagnostics by file, severity, code, and message. The main checkout is checked before and after validation. Worktrees are removed when they finish. Promotion reapplies the exact validated diff, executes the checks on main, and commits; reset returns to the tagged baseline.
+On first use, the runner initializes `sample-template/` as a separate Git repository in `.shadow-lsp-runtime/sample-repo/`. The optimized runner checks the built-in patches against a reviewed immutable snapshot and can reuse matching results in the same server process. The main checkout is checked before and after every validation, including cache hits. Unrecognized input uses the worktree path; custom patches are never executed in a worker or cached and run only in Docker. Promotion reapplies the validated diff and rechecks main before committing; reset returns to the tagged baseline.
+
+Set `SHADOWLSP_LEGACY_RUNNER=1` to always use real worktrees and subprocesses. For measurements, methodology, and audit limits, see [the performance decision log](PERFORMANCE_DECISION_LOG.md).
 
 ## API
 
@@ -68,4 +69,5 @@ Diagnostic deltas compare against the main commit used to create the shadow work
 npm run typecheck
 npm test
 SHADOWLSP_TEST_DOCKER=1 npm test  # also exercise custom validation and promotion
+npm run bench                    # compare every built-in runner and verify result parity
 ```

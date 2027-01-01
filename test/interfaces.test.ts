@@ -129,7 +129,7 @@ test("three CLI validations share one runtime and competing promotions serialize
 test("SIGINT and SIGTERM clean worktrees before the CLI exits", { skip: process.platform === "win32" }, async (t) => {
   const runtime = await createRuntime(t);
   for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
-    const run = start(t, runtime, "src/cli.ts", ["run"]);
+    const run = start(t, runtime, "src/cli.ts", ["run"], { SHADOWLSP_LEGACY_RUNNER: "1" });
     await until(async () => {
       const entries = (await readdir(runtime)).filter((name) => name.startsWith("run-" + run.child.pid + "-"));
       if (entries.length !== 3) return;
@@ -145,7 +145,7 @@ test("SIGINT and SIGTERM clean worktrees before the CLI exits", { skip: process.
 
 test("terminating the npm wrapper also cancels and cleans its CLI child", { skip: process.platform === "win32" || !process.env.npm_execpath }, async (t) => {
   const runtime = await createRuntime(t);
-  const run = start(t, runtime, process.env.npm_execpath!, ["run", "cli", "--", "run"]);
+  const run = start(t, runtime, process.env.npm_execpath!, ["run", "cli", "--", "run"], { SHADOWLSP_LEGACY_RUNNER: "1" });
   await until(async () => {
     const entries = (await readdir(runtime)).filter((name) => name.startsWith("run-"));
     if (entries.length === 3 && (await Promise.all(entries.map((entry) => access(join(runtime, entry, "checkout", ".git")).then(() => true, () => false)))).every(Boolean)) return true;

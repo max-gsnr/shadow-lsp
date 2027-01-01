@@ -40,12 +40,16 @@ function active(pid: number) {
   }
 }
 
-export async function sweepShadows(root: string, main: string) {
+export async function sweepShadows(root: string, main: string, prune = true) {
   for (const item of await readdir(root, { withFileTypes: true })) {
     if (!item.isDirectory()) continue;
     const owner = /^run-(\d+)-[A-Za-z0-9]{6}$/.exec(item.name);
     const legacy = /^run-[A-Za-z0-9]{6}$/.test(item.name);
     if (legacy || (owner && !active(Number(owner[1])))) await removeShadow(main, join(root, item.name));
   }
-  await git(["worktree", "prune", "--expire", "now"], main);
+  const registered = () => readdir(join(main, ".git", "worktrees")).then(
+    (entries) => entries.length > 0,
+    (error: NodeJS.ErrnoException) => error.code !== "ENOENT",
+  );
+  if (prune || await registered()) await git(["worktree", "prune", "--expire", "now"], main);
 }

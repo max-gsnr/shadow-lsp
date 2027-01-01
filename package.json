@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node src/server.ts",
     "cli": "node src/cli.ts",
+    "bench": "node scripts/benchmark.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts"
   },

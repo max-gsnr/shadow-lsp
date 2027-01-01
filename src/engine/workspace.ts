@@ -2,8 +2,9 @@ import { access, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "no
 import { join, resolve } from "node:path";
 import { builtInCandidates, sourceFile } from "./candidates.ts";
 import type { Candidate } from "./candidates.ts";
-import { command, diagnose, diagnosticDelta, git, projectRoot, runTargetedTests } from "./checks.ts";
+import { command, diagnose, diagnosticDelta, git, projectRoot, publicError, runTargetedTests } from "./checks.ts";
 import type { Diagnostic } from "./checks.ts";
+import { removeShadow, sweepShadows, withRepoLock } from "./repo-lock.ts";
 
 export type Step = "queued" | "creating_worktree" | "applying_patch" | "running_lsp" | "running_tests" | "done" | "error";
 type Timings = { worktreeMs: number; patchMs: number; lspMs: number; testMs: number; totalMs: number };
@@ -18,6 +19,7 @@ export interface CandidateEvent {
   delta?: Delta;
   tests?: TestResults;
   message?: string;
+  cleanupWarning?: string;
 }
 
 export interface Validation {
@@ -27,6 +29,7 @@ export interface Validation {
 }
 
 export const customId = "custom";
+export const maxPatchBytes = 32_768;
 const baselineTag = "shadowlsp-baseline";
 const baselineSubject = "Baseline sample workspace";
 const unsigned = ["-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"];
@@ -39,6 +42,7 @@ export class Workspace {
   private baselineCommit: string;
   private activeRuns = 0;
   private mutating = false;
+  private pendingCleanup = new Set<string>();
   private current: { commit: string; diagnostics: Diagnostic[] };
 
   private constructor(root: string, candidates: Candidate[], baseline: Diagnostic[], baselineCommit: string) {
@@ -54,6 +58,11 @@ export class Workspace {
     const root = resolve(runtime);
     const template = join(projectRoot, "sample-template");
     const main = join(root, "sample-repo");
+    await mkdir(root, { recursive: true });
+    return withRepoLock(root, () => Workspace.initialize(root, main, template));
+  }
+
+  private static async initialize(root: string, main: string, template: string) {
     await mkdir(main, { recursive: true });
     try {
       await access(join(main, ".git"));
@@ -75,6 +84,7 @@ export class Workspace {
       await git([...unsigned, "tag", baselineTag, rootCommit], main);
     }
     const commit = await git(["rev-parse", "--verify", tagRef + "^{commit}"], main);
+    await sweepShadows(root, main);
     const baselineSource = await readFile(join(template, sourceFile), "utf8");
     const workspace = new Workspace(root, builtInCandidates(baselineSource), [], commit);
     const head = await git(["rev-parse", "HEAD"], main);
@@ -98,22 +108,35 @@ export class Workspace {
   }
 
   private worktreeStatus() {
-    return git(["status", "--short"], this.main);
+    return git(["--no-optional-locks", "status", "--short"], this.main);
   }
 
-  async getMainWorkspaceStatus() {
+  getMainWorkspaceStatus() {
+    return withRepoLock(this.root, () => this.readMainWorkspaceStatus());
+  }
+
+  private async readMainWorkspaceStatus() {
     const [status, commit, subject, body] = await Promise.all([
       this.worktreeStatus(), git(["rev-parse", "HEAD"], this.main),
       git(["log", "-1", "--format=%s"], this.main), git(["log", "-1", "--format=%b"], this.main),
     ]);
     const untouched = status === "" && commit === this.baselineCommit;
     const promoted = subject.startsWith("Promote ") ? subject.slice("Promote ".length) : null;
+    let diagnostics = status ? null : this.current.diagnostics;
+    const sandbox = body.split("\n")[0] === customId;
     if (!status && this.current.commit !== commit) {
-      this.current = { commit, diagnostics: await diagnose(this.main, body === customId) };
+      try {
+        diagnostics = await diagnose(this.main, sandbox);
+        this.current = { commit, diagnostics };
+      } catch (error) {
+        if (!sandbox) throw error;
+        diagnostics = null;
+      }
     }
     return {
       status, commit, baselineCommit: this.baselineCommit, clean: status === "", untouched, promoted,
-      diagnostics: status ? null : this.current.diagnostics, baselineDiagnostics: this.baseline, candidates: this.candidates,
+      promotedWithIssues: Boolean(promoted && (body.includes("Promoted-with-issues: yes") || diagnostics?.some((item) => item.severity === "error"))),
+      diagnostics, baselineDiagnostics: this.baseline, candidates: this.candidates,
     };
   }
 
@@ -125,7 +148,7 @@ export class Workspace {
       return candidate;
     });
     if (customPatch !== undefined) {
-      if (typeof customPatch !== "string" || !customPatch.trim() || Buffer.byteLength(customPatch) > 32_768) {
+      if (typeof customPatch !== "string" || !customPatch.trim() || Buffer.byteLength(customPatch) > maxPatchBytes) {
         throw new Error("Custom patch must be a non-empty unified diff up to 32 KiB");
       }
       selected.push({ id: customId, name: "Custom Patch", description: "Reviewer-supplied patch, checked in a restricted container.", patch: customPatch });
@@ -134,14 +157,20 @@ export class Workspace {
     return selected;
   }
 
-  async runCandidates(candidates: Candidate[], emit: (event: CandidateEvent) => void = () => {}): Promise<Validation> {
+  async runCandidates(candidates: Candidate[], emit: (event: CandidateEvent) => void = () => {}, signal?: AbortSignal): Promise<Validation> {
+    signal?.throwIfAborted();
     if (this.mutating) throw new Error("Workspace is being updated");
     this.activeRuns++;
     try {
-      const status = await this.getMainWorkspaceStatus();
+      const status = await withRepoLock(this.root, async () => {
+        await this.sweep();
+        return this.readMainWorkspaceStatus();
+      });
+      signal?.throwIfAborted();
       if (!status.untouched) throw new Error("Reset to the clean baseline before validating candidates");
       for (const candidate of candidates) emit({ candidateId: candidate.id, step: "queued" });
-      const results = await Promise.all(candidates.map((candidate) => this.runCandidate(candidate, status.commit, emit)));
+      const results = await Promise.all(candidates.map((candidate) => this.runCandidate(candidate, status.commit, emit, signal)));
+      signal?.throwIfAborted();
       const after = await this.getMainWorkspaceStatus();
       return { results, baseCommit: status.commit, mainUntouched: after.untouched && after.commit === status.commit };
     } finally {
@@ -152,17 +181,22 @@ export class Workspace {
   private async apply(candidate: Candidate, cwd: string, patchPath: string) {
     const patch = candidate.patch.endsWith("\n") ? candidate.patch : candidate.patch + "\n";
     await writeFile(patchPath, patch, { mode: 0o600 });
-    const summary = await git(["apply", "--numstat", "-z", patchPath], cwd);
+    const apply = async (args: string[]) => {
+      const result = await command("git", ["apply", ...args, patchPath], cwd);
+      if (result.code) throw new Error("Patch does not apply to " + sourceFile + ". Check the unified diff and baseline context.");
+      return result.stdout.trim();
+    };
+    const summary = await apply(["--numstat", "-z"]);
     const allowed = new RegExp("^\\d+\\t\\d+\\t" + sourceFile.replace(".", "\\.") + "\\0$");
     if (!allowed.test(summary)) throw new Error("A patch may modify only " + sourceFile);
-    await git(["apply", "--index", "--whitespace=nowarn", patchPath], cwd);
+    await apply(["--index", "--whitespace=nowarn"]);
     const changed = await git(["diff", "--cached", "--raw", "--"], cwd);
     if (!changed.startsWith(":100644 100644 ") || !changed.endsWith("\t" + sourceFile) || !changed.includes(" M\t")) {
       throw new Error("The patch must edit the existing source file without changing its mode");
     }
   }
 
-  private async runCandidate(candidate: Candidate, base: string, emit: (event: CandidateEvent) => void) {
+  private async runCandidate(candidate: Candidate, base: string, emit: (event: CandidateEvent) => void, signal?: AbortSignal) {
     const start = performance.now();
     const timings: Partial<Timings> = {};
     let temp: string | undefined;
@@ -175,9 +209,12 @@ export class Workspace {
     };
     try {
       step("creating_worktree");
-      temp = await mkdtemp(join(this.root, "run-"));
+      temp = await mkdtemp(join(this.root, "run-" + process.pid + "-"));
       const candidatePath = join(temp, "checkout");
-      await git(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", candidatePath, base], this.main);
+      await withRepoLock(this.root, async () => {
+        signal?.throwIfAborted();
+        await git(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", candidatePath, base], this.main);
+      });
       worktree = candidatePath;
       await symlink(join(projectRoot, "node_modules"), join(worktree, "node_modules"), "dir");
       timings.worktreeMs = Math.round(performance.now() - start);
@@ -188,54 +225,73 @@ export class Workspace {
       step("running_lsp");
       phase = performance.now();
       const sandbox = candidate.id === customId;
-      const diagnostics = await diagnose(worktree, sandbox);
+      const diagnostics = await diagnose(worktree, sandbox, signal);
       const delta = diagnosticDelta(this.baseline, diagnostics);
       timings.lspMs = Math.round(performance.now() - phase);
       step("running_tests", { diagnostics, delta });
       phase = performance.now();
-      const tests = await runTargetedTests(worktree, sandbox);
+      const tests = await runTargetedTests(worktree, sandbox, signal);
       timings.testMs = Math.round(performance.now() - phase);
       result = { candidateId: candidate.id, step: "done", diagnostics, delta, tests };
     } catch (error) {
-      result = { candidateId: candidate.id, step: "error", message: (error as Error).message };
+      result = { candidateId: candidate.id, step: "error", message: publicError(error, this.root) };
     } finally {
       try {
-        if (worktree) await git(["worktree", "remove", "--force", worktree], this.main);
-        if (temp) await rm(temp, { recursive: true, force: true });
+        const directory = temp;
+        if (directory) await withRepoLock(this.root, () => removeShadow(this.main, directory));
       } catch {
-        result = { candidateId: candidate.id, step: "error", message: "Could not clean up the shadow worktree" };
+        if (temp) this.pendingCleanup.add(temp);
+        result.cleanupWarning = "Shadow worktree cleanup is pending. Reset or restart to retry.";
       }
     }
     timings.totalMs = Math.round(performance.now() - start);
     return step(result.step, { ...result, timings });
   }
 
+  private async sweep() {
+    for (const directory of this.pendingCleanup) {
+      try {
+        await removeShadow(this.main, directory);
+        this.pendingCleanup.delete(directory);
+      } catch {
+        continue;
+      }
+    }
+    await sweepShadows(this.root, this.main);
+  }
+
   private async updateMain<T>(operation: () => Promise<T>) {
     if (this.activeRuns || this.mutating) throw new Error("Wait until workspace validation finishes");
     this.mutating = true;
     try {
-      return await operation();
+      return await withRepoLock(this.root, operation);
     } finally {
       this.mutating = false;
     }
   }
 
-  async promoteCandidate(candidate: Candidate, validation: Validation) {
-    if (!validation.mainUntouched || !validation.results.some((item) => item.candidateId === candidate.id && item.step === "done" && item.tests && !item.tests.failed)) {
-      throw new Error("Only a completed candidate that passed tests in an unchanged workspace can be promoted");
+  async promoteCandidate(candidate: Candidate, validation: Validation, { force = false, signal }: { force?: boolean; signal?: AbortSignal } = {}) {
+    const validated = validation.results.find((item) => item.candidateId === candidate.id && item.step === "done");
+    if (!validation.mainUntouched || !validated?.tests || !validated.diagnostics) {
+      throw new Error("Only a completed candidate from an unchanged workspace can be promoted");
     }
+    const hasIssues = (diagnostics: Diagnostic[], tests: TestResults) => tests.failed > 0 || diagnostics.some((item) => item.severity === "error");
+    if (!force && hasIssues(validated.diagnostics, validated.tests)) throw new Error("This candidate has TypeScript errors or failing tests. Explicit override is required to promote it.");
     return this.updateMain(async () => {
-      const status = await this.getMainWorkspaceStatus();
+      signal?.throwIfAborted();
+      const status = await this.readMainWorkspaceStatus();
       if (!status.untouched || status.commit !== validation.baseCommit) throw new Error("Main workspace changed; reset and run again");
       const temp = await mkdtemp(join(this.root, "promote-"));
       try {
         await this.apply(candidate, this.main, join(temp, "candidate.patch"));
         const sandbox = candidate.id === customId;
-        const [diagnostics, tests] = await Promise.all([diagnose(this.main, sandbox), runTargetedTests(this.main, sandbox)]);
-        if (tests.failed) throw new Error("Tests failed on main; promotion was rolled back");
-        await Workspace.commit(this.main, "Promote " + candidate.name, candidate.id);
+        const [diagnostics, tests] = await Promise.all([diagnose(this.main, sandbox, signal), runTargetedTests(this.main, sandbox, signal)]);
+        signal?.throwIfAborted();
+        const issues = hasIssues(diagnostics, tests);
+        if (!force && issues) throw new Error("Checks failed on main; promotion was rolled back");
+        await Workspace.commit(this.main, "Promote " + candidate.name, candidate.id + (issues ? "\n\nPromoted-with-issues: yes" : ""));
         this.current = { commit: await git(["rev-parse", "HEAD"], this.main), diagnostics };
-        return { workspace: await this.getMainWorkspaceStatus(), tests, delta: diagnosticDelta(this.baseline, diagnostics) };
+        return { workspace: await this.readMainWorkspaceStatus(), tests, delta: diagnosticDelta(this.baseline, diagnostics) };
       } catch (error) {
         await git(["restore", "--source=HEAD", "--staged", "--worktree", "--", sourceFile], this.main);
         throw error;
@@ -249,9 +305,9 @@ export class Workspace {
     return this.updateMain(async () => {
       if (await this.worktreeStatus()) throw new Error("Move or restore uncommitted files in the generated sample before resetting");
       await git(["reset", "--hard", this.baselineCommit], this.main);
-      await git(["worktree", "prune"], this.main);
+      await this.sweep();
       this.current = { commit: this.baselineCommit, diagnostics: this.baseline };
-      return this.getMainWorkspaceStatus();
+      return this.readMainWorkspaceStatus();
     });
   }
 }

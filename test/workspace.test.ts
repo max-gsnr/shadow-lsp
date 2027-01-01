@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { sourceFile } from "../src/engine/candidates.ts";
-import { diagnosticDelta, git, parseDiagnostics } from "../src/engine/checks.ts";
+import { diagnosticDelta, git, parseDiagnostics, publicError } from "../src/engine/checks.ts";
 import { Workspace } from "../src/engine/workspace.ts";
 import type { CandidateEvent } from "../src/engine/workspace.ts";
 
@@ -15,6 +15,12 @@ test("diagnostics compare by content and count duplicates, not shifted lines", (
   assert.deepEqual(diagnosticDelta(baseline, current), {
     errorDelta: -1, warningDelta: 1, fixedDiagnostics: [baseline[1]], newDiagnostics: [current[1]],
   });
+});
+
+test("client errors redact absolute paths while retaining relative paths", () => {
+  assert.equal(publicError("Failed at /var/local/runtime/candidate.patch"), "Failed at candidate.patch");
+  assert.equal(publicError("File src/nested/task-queue.ts"), "File src/nested/task-queue.ts");
+  assert.equal(publicError("File C:\\Users\\name\\runtime\\candidate.patch"), "File candidate.patch");
 });
 
 test("competing worktrees validate in parallel; promotion and reset update only the sample", async (t) => {
@@ -49,7 +55,7 @@ test("competing worktrees validate in parallel; promotion and reset update only 
   assert.equal(validation.results[1].delta?.newDiagnostics.length, 1);
   assert.equal(validation.results[2].tests?.cases.find((result) => !result.passed)?.name, "rejects new tasks at capacity");
   assert.equal((await git(["worktree", "list", "--porcelain"], workspace.main)).split("\n").filter((line) => line.startsWith("worktree ")).length, 1);
-  await assert.rejects(workspace.promoteCandidate(workspace.candidates[2], validation), /passed tests/);
+  await assert.rejects(workspace.promoteCandidate(workspace.candidates[2], validation), /TypeScript errors or failing tests/);
 
   const promotion = await workspace.promoteCandidate(workspace.candidates[0], validation);
   assert.equal(promotion.workspace.promoted, "Strict Type-Safe Fix");
@@ -98,8 +104,9 @@ test("a test suite that cannot import patched source fails validation and cannot
   const validation = await workspace.runCandidates([candidate]);
   assert.equal(validation.results[0].tests?.passed, 0);
   assert.equal(validation.results[0].tests?.failed, 1);
-  assert.deepEqual(validation.results[0].tests?.cases, [{ name: "test/task-queue.test.mjs", passed: false }]);
-  await assert.rejects(workspace.promoteCandidate(candidate, validation), /passed tests/);
+  assert.equal(validation.results[0].tests?.cases[0].name, "test/task-queue.test.mjs");
+  assert.match(validation.results[0].tests?.cases[0].detail ?? "", /does not provide an export/);
+  await assert.rejects(workspace.promoteCandidate(candidate, validation), /TypeScript errors or failing tests/);
   assert.equal((await workspace.getMainWorkspaceStatus()).untouched, true);
 });
 

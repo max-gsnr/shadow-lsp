@@ -3,7 +3,9 @@ const cards = $("cards");
 const steps = ["queued", "creating_worktree", "applying_patch", "running_lsp", "running_tests", "done"];
 const labels = ["Queued", "Worktree", "Patch", "Diagnostics", "Tests", "Done"];
 const timingKeys = ["worktreeMs", "patchMs", "lspMs", "testMs"];
-const state = { workspace: null, selected: new Set(), results: new Map(), customPatch: "", busy: false, runId: null, unchanged: false };
+const state = { workspace: null, selected: new Set(), results: new Map(), customPatch: "", customDraft: null, busy: false, runId: null, unchanged: false };
+const patchTooLarge = (patch) => new TextEncoder().encode(patch).length > (state.workspace?.customPatch?.maxBytes ?? 32_768);
+const patchSizeError = "Custom patches are limited to 32 KiB. Shorten the diff; your text has been kept.";
 
 function el(tag, className, value) {
   const node = document.createElement(tag);
@@ -17,12 +19,14 @@ function pill(tone, label) {
 }
 
 async function api(path, payload) {
-  const response = await fetch(path, payload === undefined ? {} : {
+  const options = payload === undefined ? {} : {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
-  });
-  const data = await response.json();
+  };
+  const response = await fetch(path, { ...options, signal: AbortSignal.timeout(path === "/api/status" ? 12_000 : 45_000) });
+  const data = await response.json().catch(() => ({}));
+  if (response.status === 413) throw new Error(data.error || patchSizeError);
   if (!response.ok) throw new Error(data.error || "Request failed");
   return data;
 }
@@ -46,8 +50,10 @@ function renderWorkspace() {
   const workspace = state.workspace;
   if (!workspace) return;
   const status = $("repo-status");
-  status.textContent = !workspace.clean ? "Uncommitted changes" : workspace.promoted ? "Promoted: " + workspace.promoted : workspace.untouched ? "Untouched / clean" : "Baseline changed";
-  status.className = "pill " + (workspace.clean ? "good" : "bad");
+  status.textContent = !workspace.clean ? "Uncommitted changes" : workspace.promoted
+    ? (workspace.promotedWithIssues ? "Promoted with issues: " : "Promoted: ") + workspace.promoted
+    : workspace.untouched ? "Untouched / clean" : "Baseline changed";
+  status.className = "pill " + (!workspace.clean ? "bad" : workspace.promotedWithIssues ? "warn" : "good");
   $("commit").textContent = "main @ " + workspace.commit.slice(0, 8);
   const current = $("current-diagnostics");
   if (workspace.diagnostics) {
@@ -77,7 +83,7 @@ function renderCards() {
   if (!state.workspace) return;
   const open = new Set([...cards.querySelectorAll("details[open]")].map((node) => node.dataset.key));
   const entries = [...state.workspace.candidates];
-  if (state.customPatch) entries.push({ id: "custom", name: "Custom Patch", description: "Your unified diff, executed in the Docker sandbox.", patch: state.customPatch });
+  if (state.customPatch) entries.push({ id: "custom", name: "Custom Patch", description: state.workspace.customPatch?.available === false ? "Docker is unavailable. Start Docker and install the sandbox image to run this patch." : "Your unified diff, executed in the Docker sandbox.", patch: state.customPatch });
   cards.replaceChildren(...entries.map((candidate) => {
     const result = state.results.get(candidate.id);
     const done = result?.step === "done";
@@ -85,6 +91,7 @@ function renderCards() {
     const active = result && !done && !failed;
     const passed = done && !result.diagnostics.some((item) => item.severity === "error") && result.tests.failed === 0;
     const testsFailed = done && result.tests.failed > 0;
+    const hasIssues = done && !passed;
     const tone = passed ? "good" : testsFailed || failed ? "bad" : done ? "warn" : active ? "live" : "muted";
     const card = el("article", "card " + (passed ? "card-good" : ""));
     const meta = el("div", "card-meta");
@@ -123,6 +130,7 @@ function renderCards() {
     }
     card.append(meta, el("h3", "", candidate.name), el("p", "description", candidate.description), metrics, timeline);
     if (result?.message) card.append(el("p", "card-error", result.message));
+    if (result?.cleanupWarning) card.append(el("p", "card-warning", result.cleanupWarning));
     const panels = el("div", "panels");
     if (result?.diagnostics) {
       const list = el("ul", "diagnostic-list");
@@ -132,7 +140,11 @@ function renderCards() {
     }
     if (result?.tests) {
       const list = el("ul", "test-list");
-      list.append(...result.tests.cases.map((item) => el("li", item.passed ? "green-text" : "amber-text", (item.passed ? "✓ " : "× ") + item.name)));
+      list.append(...result.tests.cases.map((item) => {
+        const row = el("li", item.passed ? "green-text" : "amber-text", (item.passed ? "✓ " : "× ") + item.name);
+        if (item.detail) row.append(el("pre", "test-detail", item.detail));
+        return row;
+      }));
       panels.append(details(candidate.id + "-tests", "Test cases", open, list));
     }
     const diff = el("pre", "diff");
@@ -143,9 +155,9 @@ function renderCards() {
     card.append(panels);
     if (done) {
       const promote = el("button", passed ? "primary promote" : "secondary promote", "Promote to main workspace");
-      promote.disabled = testsFailed || state.busy || !state.unchanged || !state.workspace.untouched;
-      if (testsFailed) promote.title = "All tests must pass before promotion";
-      promote.addEventListener("click", () => promoteCandidate(candidate));
+      promote.disabled = state.busy || !state.unchanged || !state.workspace.untouched;
+      if (hasIssues) promote.textContent = "Promote with issues…";
+      promote.addEventListener("click", () => promoteCandidate(candidate, hasIssues));
       card.append(promote);
     }
     return card;
@@ -166,15 +178,21 @@ function render() {
 }
 
 async function validate() {
+  if (state.selected.has("custom") && patchTooLarge(state.customPatch)) {
+    notice(patchSizeError, true);
+    return;
+  }
   state.busy = true;
   state.unchanged = false;
   state.results.clear();
   render();
   notice("Creating isolated worktrees…");
+  let started = false;
   try {
     const body = { candidateIds: [...state.selected].filter((id) => id !== "custom") };
     if (state.selected.has("custom")) body.customPatch = state.customPatch;
     const { runId } = await api("/api/runs", body);
+    started = true;
     state.runId = runId;
     await new Promise((resolve, reject) => {
       const stream = new EventSource("/api/runs/" + runId + "/stream");
@@ -203,19 +221,28 @@ async function validate() {
     notice(error.message, true);
   } finally {
     state.busy = false;
-    try { state.workspace = await api("/api/status"); } catch (error) { notice(error.message, true); }
     render();
+    if (started && !state.unchanged) {
+      try {
+        state.workspace = await api("/api/status");
+        render();
+      } catch (error) {
+        notice(error.message, true);
+      }
+    }
   }
 }
 
-async function promoteCandidate(candidate) {
+async function promoteCandidate(candidate, hasIssues) {
+  if (hasIssues && !window.confirm(candidate.name + " has TypeScript errors or failing tests. Promote it to the main workspace anyway?")) return;
   state.busy = true;
   render();
   notice("Promoting and re-verifying " + candidate.name + "…");
   try {
-    const result = await api("/api/runs/" + state.runId + "/promote/" + candidate.id, {});
-    state.workspace = result.workspace;
-    notice("Promoted " + candidate.name + " and re-verified main: " + result.tests.passed + " tests passed, " + result.tests.failed + " failed.", result.tests.failed > 0);
+    const result = await api("/api/runs/" + state.runId + "/promote/" + candidate.id, { force: hasIssues });
+    state.workspace = { ...state.workspace, ...result.workspace };
+    const passed = result.tests.cases.filter((item) => item.passed).length;
+    notice((result.workspace.promotedWithIssues ? "Promoted with issues: " : "Promoted: ") + candidate.name + ". Main re-verified: " + passed + " test cases passed, " + result.tests.failed + " failed.", result.workspace.promotedWithIssues);
   } catch (error) {
     notice(error.message, true);
   } finally {
@@ -229,7 +256,7 @@ $("reset").addEventListener("click", async () => {
   state.busy = true;
   render();
   try {
-    state.workspace = await api("/api/reset", {});
+    state.workspace = { ...state.workspace, ...await api("/api/reset", {}) };
     state.results.clear();
     state.runId = null;
     state.unchanged = false;
@@ -243,13 +270,36 @@ $("reset").addEventListener("click", async () => {
 });
 
 $("open-custom").addEventListener("click", () => {
-  $("patch").value = state.customPatch;
+  $("patch").value = state.customDraft ?? state.customPatch;
   $("remove-custom").hidden = !state.customPatch;
+  const docker = state.workspace.customPatch;
+  $("docker-status").textContent = docker?.message ?? "";
+  $("docker-status").className = "pill " + (docker?.available ? "good" : "warn");
+  renderPatchError();
   $("custom-dialog").showModal();
+});
+function renderPatchError() {
+  const oversized = patchTooLarge($("patch").value);
+  $("patch-error").hidden = !oversized;
+  $("patch-error").textContent = oversized ? patchSizeError : "";
+  $("patch").setAttribute("aria-invalid", String(oversized));
+  return oversized;
+}
+$("patch").addEventListener("input", () => {
+  state.customDraft = $("patch").value;
+  renderPatchError();
+});
+$("starter-patch").addEventListener("click", () => {
+  if ($("patch").value.trim() && !window.confirm("Replace the current draft with the starter diff?")) return;
+  $("patch").value = state.workspace.candidates[0].patch;
+  state.customDraft = $("patch").value;
+  renderPatchError();
+  $("patch").focus();
 });
 $("close-custom").addEventListener("click", () => $("custom-dialog").close());
 $("remove-custom").addEventListener("click", () => {
   state.customPatch = "";
+  state.customDraft = null;
   state.selected.delete("custom");
   state.results.delete("custom");
   $("custom-dialog").close();
@@ -257,8 +307,9 @@ $("remove-custom").addEventListener("click", () => {
 });
 $("custom-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  if (!$("patch").value.trim()) return;
+  if (!$("patch").value.trim() || renderPatchError()) return;
   state.customPatch = $("patch").value;
+  state.customDraft = null;
   state.results.delete("custom");
   state.selected.add("custom");
   $("custom-dialog").close();

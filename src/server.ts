@@ -4,8 +4,8 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import type { Candidate } from "./engine/candidates.ts";
-import { projectRoot } from "./engine/checks.ts";
-import { Workspace } from "./engine/workspace.ts";
+import { dockerAvailable, dockerRequired, projectRoot, publicError } from "./engine/checks.ts";
+import { maxPatchBytes, Workspace } from "./engine/workspace.ts";
 import type { CandidateEvent, Validation } from "./engine/workspace.ts";
 
 type FeedEvent = { type: "candidate"; event: CandidateEvent } | { type: "complete"; mainUntouched: boolean } | { type: "failed"; message: string };
@@ -41,16 +41,22 @@ const send = (res: ServerResponse, status: number, data: unknown) => {
 
 async function readBody(req: IncomingMessage) {
   if (req.headers["content-type"]?.split(";")[0] !== "application/json") throw new HttpError(415, "Use application/json");
+  const tooLarge = () => {
+    req.resume();
+    return new HttpError(413, "Request is too large. Custom patches are limited to 32 KiB.");
+  };
+  const maxBodyBytes = maxPatchBytes * 6 + 8192;
+  if (Number(req.headers["content-length"]) > maxBodyBytes) throw tooLarge();
   let body = "";
   req.setEncoding("utf8");
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     body += chunk;
-    if (Buffer.byteLength(body) > 65_536) { req.resume(); throw new HttpError(413, "Request is too large"); }
+    if (Buffer.byteLength(body) > maxBodyBytes) throw tooLarge();
   }
   try {
     const value = JSON.parse(body);
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
-    return value as { candidateIds?: string[]; customPatch?: string };
+    return value as { candidateIds?: string[]; customPatch?: string; force?: unknown };
   } catch {
     throw new HttpError(400, "Expected a JSON object");
   }
@@ -81,17 +87,19 @@ const server = createServer(async (req, res) => {
       }
     }
     if (req.method === "GET" && path === "/api/status") {
-      return send(res, 200, await workspace.getMainWorkspaceStatus());
+      const [status, available] = await Promise.all([workspace.getMainWorkspaceStatus(), dockerAvailable()]);
+      return send(res, 200, { ...status, customPatch: { available, maxBytes: maxPatchBytes, message: available ? "Docker sandbox ready" : dockerRequired } });
     }
     if (req.method === "POST" && path === "/api/runs") {
       const body = await readBody(req);
-      if ([...runs.values()].some((run) => !run.finished)) throw new HttpError(409, "Validation is already running");
       let candidates: Candidate[];
       try {
         candidates = workspace.select(body.candidateIds ?? [], body.customPatch);
       } catch (error) {
-        throw new HttpError(400, (error as Error).message);
+        throw new HttpError(400, publicError(error));
       }
+      if (body.customPatch !== undefined && !await dockerAvailable()) throw new HttpError(503, dockerRequired);
+      if ([...runs.values()].some((run) => !run.finished)) throw new HttpError(409, "Validation is already running");
       if (runs.size >= 20) {
         const oldest = runs.keys().next().value;
         if (oldest) runs.delete(oldest);
@@ -104,7 +112,7 @@ const server = createServer(async (req, res) => {
           run.validation = validation;
           broadcast(run, { type: "complete", mainUntouched: validation.mainUntouched });
         })
-        .catch((error: Error) => broadcast(run, { type: "failed", message: error.message }));
+        .catch((error: unknown) => broadcast(run, { type: "failed", message: publicError(error) }));
       return send(res, 202, { runId });
     }
     const stream = /^\/api\/runs\/([^/]+)\/stream$/.exec(path);
@@ -121,15 +129,15 @@ const server = createServer(async (req, res) => {
     }
     const promotion = /^\/api\/runs\/([^/]+)\/promote\/([^/]+)$/.exec(path);
     if (req.method === "POST" && promotion) {
-      await readBody(req);
+      const body = await readBody(req);
       const run = runs.get(promotion[1]);
       const candidate = run?.candidates.find((item) => item.id === promotion[2]);
       if (!run || !candidate) throw new HttpError(404, "Candidate or run not found");
       if (!run.validation) throw new HttpError(409, "This run has not completed validation");
       try {
-        return send(res, 200, await workspace.promoteCandidate(candidate, run.validation));
+        return send(res, 200, await workspace.promoteCandidate(candidate, run.validation, { force: body.force === true }));
       } catch (error) {
-        throw new HttpError(409, (error as Error).message);
+        throw new HttpError(409, publicError(error));
       }
     }
     if (req.method === "POST" && path === "/api/reset") {
@@ -139,7 +147,7 @@ const server = createServer(async (req, res) => {
         runs.clear();
         return send(res, 200, status);
       } catch (error) {
-        throw new HttpError(409, (error as Error).message);
+        throw new HttpError(409, publicError(error));
       }
     }
     if (req.method === "GET" && Object.hasOwn(files, path)) {
@@ -156,4 +164,7 @@ const server = createServer(async (req, res) => {
   }
 });
 
-server.listen(port, host, () => console.log("ShadowLSP listening on http://" + host + ":" + port));
+server.listen(port, host, () => {
+  const bound = server.address();
+  console.log("ShadowLSP listening on http://" + host + ":" + (typeof bound === "object" && bound ? bound.port : port));
+});

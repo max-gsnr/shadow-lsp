@@ -19,7 +19,7 @@ Open **http://127.0.0.1:3000**, click **Run Shadow Validation**, and compare the
 | B — Quick Heuristic Patch | −1 error, +0 warnings | 4/5 pass |
 | C — Aggressive Refactor | −3 errors, +0 warnings | 4/5 pass |
 
-To enable custom patches, run `docker pull node:24-bookworm-slim`. The server never pulls images during a request. Custom patches must edit only the existing `src/task-queue.ts` in the generated sample. They are checked in a Docker container with no network, read-only mounts, a non-root user, and resource limits. A worktree alone is not a sandbox. Do not use this demo as a multi-tenant service or run a promoted untrusted patch outside the container.
+Built-in candidates work after `npm ci && npm start` without Docker. For **Custom patch**, start Docker and run `docker pull node:24-bookworm-slim` first. The editor shows whether the sandbox is ready and offers a starter diff. Custom patches must be no larger than 32 KiB and may edit only `src/task-queue.ts`. They run in a Docker container with no network, read-only mounts, a non-root user, and resource limits. There is no host fallback because a Git worktree does not isolate executing code. Do not use this demo as a multi-tenant service or run a promoted untrusted patch outside the container.
 
 ## CLI
 
@@ -27,10 +27,11 @@ To enable custom patches, run `docker pull node:24-bookworm-slim`. The server ne
 npm run cli -- run
 npm run cli -- run --promote a
 npm run cli -- --promote a  # validate only A, then promote
+npm run cli -- --promote c --force  # explicitly accept failing checks
 npm run cli -- --reset
 ```
 
-The CLI and dashboard use the same runtime by default. Don't run CLI commands against the same runtime while a dashboard action is in flight. Use `SHADOWLSP_RUNTIME` to override the generated workspace location, and `PORT` / `HOST` to configure the HTTP listener.
+The CLI and dashboard use the same runtime by default. Independent validations run concurrently; mutations of the sample repo are serialized. Promotion requires unchanged main and passing checks unless explicitly overridden. The CLI cleans up on SIGINT/SIGTERM, and startup or reset sweeps orphaned worktrees. Use `SHADOWLSP_RUNTIME` to override the generated workspace location, and `PORT` / `HOST` to configure the HTTP listener.
 
 Non-loopback listeners require `SHADOWLSP_API_TOKEN`. When set, all POST requests require `Authorization: Bearer <token>`. Use an API client for authenticated mutations; the dashboard does not store a token. Leave the token unset for the default local dashboard.
 
@@ -53,10 +54,10 @@ On first use, the runner initializes `sample-template/` as a separate Git reposi
 | `GET /api/status` | Main commit and cleanliness, baseline and current diagnostics, available candidates |
 | `POST /api/runs` | Start a run with `{"candidateIds":["a","b","c"]}`; optional `customPatch` is a unified diff |
 | `GET /api/runs/:runId/stream` | SSE candidate steps, diagnostic deltas, test results, and completion; replays earlier events |
-| `POST /api/runs/:runId/promote/:candidateId` | Promote a completed candidate that passed all tests and re-verify main |
+| `POST /api/runs/:runId/promote/:candidateId` | Promote a completed candidate and re-verify main; requires `{"force":true}` to accept failed checks |
 | `POST /api/reset` | Restore the generated main repository to the baseline |
 
-Send JSON on POST requests (an empty object for promote and reset). Run history is in memory; promoted commits persist in the generated repository.
+Send JSON on POST requests (an empty object for normal promotion and reset). Run history is in memory; promoted commits persist in the generated repository.
 
 ## Checks
 

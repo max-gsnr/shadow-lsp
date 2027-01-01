@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { sourceFile } from "../src/engine/candidates.ts";
+import { builtInCandidates, sourceFile } from "../src/engine/candidates.ts";
 import { diagnosticDelta, git, parseDiagnostics, publicError } from "../src/engine/checks.ts";
+import { openTrustedShadow } from "../src/engine/trusted-shadow.ts";
 import { Workspace } from "../src/engine/workspace.ts";
 import type { CandidateEvent } from "../src/engine/workspace.ts";
 
@@ -143,6 +144,30 @@ test("virtual and cached built-ins match native CLI results and retain live Git 
   const fallback = await altered.runCandidates(altered.select(["a"]));
   assert.equal(fallback.results[0].strategy, undefined);
   assert.equal(fallback.results[0].tests?.passed, 6);
+});
+
+test("CRLF template checkouts match the canonical Git blobs and virtual overlays", async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-crlf-test-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const workspace = await Workspace.open(runtime, "legacy");
+  const commit = await git(["rev-parse", "HEAD"], workspace.main);
+  const template = join(runtime, "crlf-template");
+  for (const path of [sourceFile, "package.json", "tsconfig.json", "test/task-queue.test.mjs"]) {
+    const checkout = join(template, path);
+    const contents = await readFile(join(workspace.main, path), "utf8");
+    await mkdir(dirname(checkout), { recursive: true });
+    await writeFile(checkout, contents.replace(/\r?\n/g, "\r\n"));
+  }
+  const candidates = builtInCandidates(await readFile(join(template, sourceFile), "utf8"));
+  assert.deepEqual(candidates, workspace.candidates);
+  const patches = new Map(candidates.map(({ id, patch }) => [id, patch]));
+  const shadow = await openTrustedShadow(template, workspace.main, commit, patches, true);
+  assert.ok(shadow);
+  assert.deepEqual(shadow.diagnose("a"), []);
+  assert.equal((await shadow.test("a")).passed, 5);
+
+  await writeFile(join(template, "package.json"), "{}\r\n");
+  assert.equal(await openTrustedShadow(template, workspace.main, commit, patches, true), undefined);
 });
 
 test("a test suite that cannot import patched source fails validation and cannot promote", async (t) => {

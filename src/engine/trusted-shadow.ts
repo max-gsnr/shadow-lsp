@@ -74,7 +74,8 @@ async function runTests(cwd: string, test: string, source: string, signal?: Abor
 
 export async function openTrustedShadow(template: string, main: string, commit: string, patches: ReadonlyMap<string, string>, incremental: boolean) {
   const blobs = await Promise.all([...reviewedFiles].map(async ([path, expected]) => {
-    const bytes = await readFile(join(template, path));
+    const contents = await readFile(join(template, path), "utf8");
+    const bytes = Buffer.from(contents.replaceAll("\r\n", "\n"));
     return { path, bytes, verified: createHash("sha256").update(bytes).digest("hex") === expected };
   })).catch(() => undefined);
   if (!blobs || blobs.some(({ verified }) => !verified)) return;

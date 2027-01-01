@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { Worker } from "node:worker_threads";
 import { builtInCandidates, sourceFile } from "../src/engine/candidates.ts";
 import { diagnosticDelta, git, parseDiagnostics, publicError } from "../src/engine/checks.ts";
 import { openTrustedShadow } from "../src/engine/trusted-shadow.ts";
@@ -115,6 +116,25 @@ test("virtual and cached built-ins match native CLI results and retain live Git 
   const warm = await workspace.runCandidates(workspace.candidates);
   assert.deepEqual(warm.results.map(evidence), original);
   assert.ok(warm.results.every((result) => result.strategy === "cached"));
+  for (const variant of [1, 2, 1]) {
+    const fresh = await workspace.runBuiltInVariant(variant);
+    assert.ok(fresh.mainUntouched);
+    assert.ok(fresh.results.every((result) => result.strategy === "virtual"));
+    assert.deepEqual(fresh.results.map(evidence), (await legacy.runBuiltInVariant(variant)).results.map(evidence));
+    assert.equal(fresh.results[0].tests?.failed, variant === 2 ? 1 : 0);
+  }
+  assert.throws(() => workspace.runBuiltInVariant(0), /Invalid built-in variant/);
+  assert.deepEqual((await workspace.runCandidates(workspace.candidates)).results.map(evidence), original);
+  const failWorker = t.mock.method(Worker.prototype, "postMessage", function (this: Worker) {
+    void this.terminate();
+  });
+  try {
+    const fallback = await workspace.runBuiltInVariant(3);
+    assert.ok(fallback.results.every((result) => result.step === "done" && result.strategy === undefined));
+    assert.deepEqual(fallback.results.map(evidence), (await legacy.runBuiltInVariant(3)).results.map(evidence));
+  } finally {
+    failWorker.mock.restore();
+  }
   assert.deepEqual((await readdir(runtime)).filter((name) => name.startsWith("run-")), []);
   const removedCheckout = join(runtime, "run-2147483647-abcdef");
   await git(["worktree", "add", "--detach", removedCheckout, "HEAD"], workspace.main);
@@ -164,7 +184,7 @@ test("CRLF template checkouts match the canonical Git blobs and virtual overlays
   const shadow = await openTrustedShadow(template, workspace.main, commit, patches, true);
   assert.ok(shadow);
   assert.deepEqual(shadow.diagnose("a"), []);
-  assert.equal((await shadow.test("a")).passed, 5);
+  assert.equal((await shadow.prepareTest("a")()).passed, 5);
 
   await writeFile(join(template, "package.json"), "{}\r\n");
   assert.equal(await openTrustedShadow(template, workspace.main, commit, patches, true), undefined);

@@ -46,7 +46,7 @@ Selected completed patch → main checkout → re-verify → commit
 
 On first use, the runner initializes `sample-template/` as a separate Git repository in `.shadow-lsp-runtime/sample-repo/`. The optimized runner checks the built-in patches against a reviewed immutable snapshot and can reuse matching results in the same server process. The main checkout is checked before and after every validation, including cache hits. Unrecognized input uses the worktree path; custom patches are never executed in a worker or cached and run only in Docker. Promotion reapplies the validated diff and rechecks main before committing; reset returns to the tagged baseline.
 
-Set `SHADOWLSP_LEGACY_RUNNER=1` to always use real worktrees and subprocesses. For measurements, methodology, and audit limits, see [the performance decision log](PERFORMANCE_DECISION_LOG.md).
+Set `SHADOWLSP_LEGACY_RUNNER=1` to always use real worktrees and subprocesses. In the recorded equal-work benchmark, previously unseen built-in patches took **1877.421 ms → 109.704 ms at warm p50 (17.114×)**, with both runners executing the compiler and tests and producing identical evidence. **Memoized replay** of the three unchanged built-ins took **11.735 ms p50** separately; it skips those checks and is not an equal-work speedup. See [the performance decision log](PERFORMANCE_DECISION_LOG.md) for the measured ranges, machine, and methodology.
 
 ## API
 
@@ -69,5 +69,6 @@ Diagnostic deltas compare against the main commit used to create the shadow work
 npm run typecheck
 npm test
 SHADOWLSP_TEST_DOCKER=1 npm test  # also exercise custom validation and promotion
-npm run bench                    # compare every built-in runner and verify result parity
+npm run bench                    # fresh patch parity and latency, plus separate memoized replay
+SHADOWLSP_BENCH_DOCKER=1 npm run bench  # also measure the separate custom Docker path
 ```

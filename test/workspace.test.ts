@@ -480,33 +480,38 @@ test("CRLF template checkouts match the canonical Git blobs and virtual overlays
   assert.equal(await openTrustedShadow(template, workspace.main, commit, patches, true), undefined);
 });
 
-test("source bootstrap canonicalizes CRLF fixture copies with Git conversion disabled", async (t) => {
+test("source bootstrap canonicalizes CRLF fixture copies independently of Git conversion", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "shadowlsp-crlf-source-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   for (const path of ["src", "sample-template", "package.json"]) {
     await cp(join(projectRoot, path), join(root, path), { recursive: true });
   }
   await symlink(join(projectRoot, "node_modules"), join(root, "node_modules"), "junction");
-  const runtime = join(root, "runtime");
-  const main = join(runtime, "sample-repo");
-  await mkdir(main, { recursive: true });
-  await git(["init", "--template=", "-b", "main"], main);
-  await git(["config", "--local", "core.autocrlf", "false"], main);
   for (const path of fixturePaths) {
     const file = join(root, "sample-template", path);
     await writeFile(file, (await readFile(file, "utf8")).replace(/\r?\n/g, "\r\n"));
   }
   const source: typeof import("../src/engine/workspace.ts") = await import(pathToFileURL(join(root, "src/engine/workspace.ts")).href);
-  const workspace = await source.Workspace.open(runtime);
-  for (const path of fixturePaths) {
-    const input = await readFile(join(root, "sample-template", path), "utf8");
-    assert.match(input, /\r\n/);
-    assert.equal(await readFile(join(main, path), "utf8"), input.replaceAll("\r\n", "\n"));
+  for (const autocrlf of ["false", "true"]) {
+    await t.test(`core.autocrlf=${autocrlf} with core.safecrlf=true`, async () => {
+      const runtime = join(root, `runtime-${autocrlf}`);
+      const main = join(runtime, "sample-repo");
+      await mkdir(main, { recursive: true });
+      await git(["init", "--template=", "-b", "main"], main);
+      await git(["config", "--local", "core.autocrlf", autocrlf], main);
+      await git(["config", "--local", "core.safecrlf", "true"], main);
+      const workspace = await source.Workspace.open(runtime);
+      for (const path of fixturePaths) {
+        const input = await readFile(join(root, "sample-template", path), "utf8");
+        assert.match(input, /\r\n/);
+        assert.equal(await readFile(join(main, path), "utf8"), input.replaceAll("\r\n", "\n"));
+      }
+      const { results: [a], mainUntouched } = await workspace.runCandidates(workspace.select(["a"]));
+      assert.equal(mainUntouched, true);
+      assert.equal(a.strategy, "virtual");
+      assert.equal(a.tests?.passed, 5);
+    });
   }
-  const { results: [a], mainUntouched } = await workspace.runCandidates(workspace.select(["a"]));
-  assert.equal(mainUntouched, true);
-  assert.equal(a.strategy, "virtual");
-  assert.equal(a.tests?.passed, 5);
 });
 
 test("promotion rollback restores the baseline without running system, global or local hooks", async (t) => {

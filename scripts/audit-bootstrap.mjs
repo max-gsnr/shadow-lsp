@@ -63,7 +63,7 @@ async function compare() {
         await writeFile(path, source.replace(init, init + `
       await cp(template, main, { recursive: true });
       await normalizeFixtureLineEndings(main);
-      await git(["add", "--force", "--", ...fixturePaths], main);
+      await git(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "add", "--force", "--", ...fixturePaths], main);
       await Workspace.commit(main, baselineSubject);
       const oid = await git(["rev-parse", "--verify", "HEAD^{commit}"], main);
       if (!await readVerifiedFixture(template, main, oid)) {

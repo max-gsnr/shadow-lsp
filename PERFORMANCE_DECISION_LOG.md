@@ -16,20 +16,20 @@ Opening and the first validation are measured separately from warm validation, w
 
 Ubuntu 22.04.5 LTS, Linux 6.8.0-1060-aws x64; Intel(R) Xeon(R) Processor, 4 visible and available logical CPUs; 16,760,627,200 bytes of RAM; Node v24.24.0, npm 11.21.3, TypeScript 5.9.3, Git 2.56.1, Docker Engine 29.10.0. Docker image: `node:24-bookworm-slim`, `sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202`.
 
-**Equal work: 81.700 ms optimized vs. 1742.883 ms legacy warm p50** across three paired batches with 125 ms between fresh requests in both arms (12 warm requests per batch). The complete evidence matched on every fresh iteration, and each optimized batch leased 39 one-shot workers including the cold run.
+**Equal work: 94.816 ms optimized vs. 1833.554 ms legacy warm p50** in the final Round 5 capture, across three paired batches with 125 ms between fresh requests in both arms (12 warm requests per batch). The complete evidence matched on every fresh iteration, and each optimized batch leased 39 one-shot workers including the cold run.
 
 | Path | Samples | Min | p50 | p95 | Mean | Max |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fresh legacy, warm | 36 | 1442.682 | 1742.883 | 3141.442 | 1889.390 | 3316.893 |
-| Fresh optimized, warm | 36 | 68.427 | 81.700 | 119.997 | 88.002 | 132.959 |
-| Fresh legacy, first validation | 3 | 1760.775 | 1860.951 | 1962.656 | 1861.461 | 1962.656 |
-| Fresh optimized, first validation | 3 | 90.268 | 119.762 | 163.929 | 124.653 | 163.929 |
-| Fresh legacy, startup to first result | 3 | 2652.968 | 2824.019 | 2913.105 | 2796.697 | 2913.105 |
-| Fresh optimized, startup to first result | 3 | 901.424 | 1065.688 | 1613.440 | 1193.517 | 1613.440 |
-| Memoized replay, warm (not equal work) | 36 | 9.936 | 11.093 | 17.619 | 12.020 | 22.085 |
-| Custom Docker, warm (one candidate) | 36 | 2223.170 | 2577.520 | 3025.322 | 2602.303 | 3039.730 |
+| Fresh legacy, warm | 36 | 1465.199 | 1833.554 | 2321.483 | 1884.457 | 2771.953 |
+| Fresh optimized, warm | 36 | 68.722 | 94.816 | 166.903 | 110.163 | 167.252 |
+| Fresh legacy, first validation | 3 | 1916.423 | 1947.537 | 3113.321 | 2325.760 | 3113.321 |
+| Fresh optimized, first validation | 3 | 118.068 | 133.119 | 208.299 | 153.162 | 208.299 |
+| Fresh legacy, startup to first result | 3 | 2900.719 | 2913.883 | 5100.531 | 3638.378 | 5100.531 |
+| Fresh optimized, startup to first result | 3 | 1089.146 | 1112.684 | 1330.765 | 1177.532 | 1330.765 |
+| Memoized replay, warm (not equal work) | 36 | 9.793 | 11.893 | 23.581 | 14.866 | 39.356 |
+| Custom Docker, warm (one candidate) | 36 | 2473.902 | 2854.309 | 4310.487 | 2939.544 | 4427.593 |
 
-The warm latency rule flagged five legacy and four replay samples, and none for optimized or Docker; all remain included. Three cold samples show the observed range, not a reliable tail estimate. On the project’s 4-CPU Xeon host, paired fresh warm p50 ratios were 18.727×, 20.971× and 22.856×. Reaching 100× at those legacy batch baselines would require 16.349–20.285 ms fresh p50, versus 73.978–108.317 ms observed. The optimized outer windows measured 19.682 ms p50 and 22.182 ms mean across all warm samples; skipping all intervening work would change the operation.
+The warm latency rule flagged two legacy, one replay, five Docker, and no optimized samples; all remain included. Three cold samples show the observed range, not a reliable tail estimate. On the project’s 4-CPU Xeon host, paired fresh warm p50 ratios were 20.186×, 11.837× and 21.065×. Reaching 100× at those legacy batch baselines would require 17.533–18.761 ms fresh p50, versus 86.856–154.516 ms observed. The optimized outer windows measured 23.482 ms p50 and 27.557 ms mean across all warm samples; skipping all intervening work would change the operation. Compared with the earlier Round 4 project capture, optimized warm latency rose from 81.700/119.997/88.002 to 94.816/166.903/110.163 ms (p50/p95/mean). These separate captures are not a matched before/after test of the untracked-files guard and do not establish that the code change caused the difference or that nothing got slower.
 
 ### Independent Round 4 reviewer host — Intel Xeon, 8 logical CPUs
 
@@ -43,6 +43,53 @@ The reviewer's separate run used PR #7 main (`ada3b51`), 33,646,821,376 bytes of
 | Custom Docker (one candidate) | 2833.905 | 5368.229 | 3110.654 |
 
 On the reviewer's 8-CPU Xeon host, the warm p50 ratios by batch were 18.533×, 15.937× and 16.818× (observed span: **15.937–18.533×**), versus 20.293×, 24.298× and 23.365× on the earlier PR #7 project 4-CPU Xeon capture. These are ratios of within-batch legacy and optimized p50s, not uncertainty intervals or portable estimates. Both paths were faster at warm p50 on the reviewer host in those captures; the measurements do not isolate the effect of CPU count.
+
+## Independent audit: response to Round 5 — PR #8 baseline (`bb4c995`)
+
+**Cold startup and benchmark scope.** On the independent 8-CPU Xeon, the reviewer's 40 paired PR #6 → PR #7 observations put startup p95 at 1323.427 → 1324.480 ms (difference +1.053 ms, 95% paired interval −71.216 to +168.571 ms). PR #7 → PR #8 changed no engine code and still measured 2082.221 → 1988.329 ms (difference −93.891 ms, interval −245.431 to +133.386 ms). All 40 pairs per comparison matched exactly; the original three-sample spike did not recur. Neither comparison excludes smaller shifts or explains load. The reviewer reproduced the equal-work calculation, not the same p50 ratios. For the latest independent 8-CPU, 125 ms run:
+
+| Warm workload | p50 (ms) | p95 (ms) | Mean (ms) |
+| --- | ---: | ---: | ---: |
+| Fresh legacy | 1187.490 | 1746.592 | 1249.067 |
+| Fresh optimized | 77.863 | 130.908 | 83.738 |
+| Memoized replay (not equal work) | 12.975 | 37.353 | 17.445 |
+| Custom Docker (one candidate) | 2776.376 | 3967.761 | 2971.614 |
+
+That Round 5 reviewer run on the 8-CPU Xeon measured within-batch fresh warm p50 ratios of 16.878×, 17.089× and 12.595×. Neither the reviewer nor the project captures establish throughput or a cross-machine speedup range.
+
+**Git cleanliness fixed.** Both the human-readable status guard and the fast porcelain-v2 guard now select `--untracked-files=normal` explicitly. The previous commands inherited `status.showUntrackedFiles=no` and could mark an ordinary untracked file clean. The regression sets that config in the generated repository and verifies dirty status, rejection before both optimized and native validation, rejection before promotion and reset, and detection after a cache hit. This retains standard Git ignore behavior and uses the same lock and two live boundary reads. When Git is configured not to scan untracked paths, the fix deliberately restores that work; it cannot preserve the latency of skipping it.
+
+**Safeguards retained.** The local Round 5 probes reproduced exact native evidence with no cached result for all 17 injected worker faults. The finite concurrency and cancellation matrix peaked at three workers and ended with 99 starts, 99 exits and no live workers. The lock blocked dispatch until release; promotion rechecked on main and refused a stale base; identical custom patch bytes still took two restricted Docker launches without a host worker job. The Git audit agreed across fast and legacy guards and now reported dirty for both with untracked-file display suppressed.
+
+**Combined status metadata not adopted.** One `git log` for OID, subject and body would remove two subprocesses while leaving the parallel status query and lock intact. On the reviewer's 8-CPU host, 16 AB/BA pairs improved warm polling p50/p95/mean from 16.890/30.127/19.045 to 9.826/21.211/11.546 ms, but first-read p95 rose from 28.976 to 34.974 ms and startup p50 rose from 1239.894 to 1268.370 ms. On the project’s 4-CPU host, a separate 16-pair run archived PR #8 for both arms and found:
+
+| Phase (ms, p50 / p95 / mean) | Separate queries | Combined query |
+| --- | --- | --- |
+| Open (before either status query) | 1169.515 / 1493.319 / 1203.712 | 1215.756 / 1600.245 / 1260.250 |
+| First status read | 18.058 / 49.764 / 22.276 | 11.955 / 31.926 / 15.415 |
+| First validation | 112.176 / 153.509 / 117.593 | 115.049 / 199.985 / 121.778 |
+| Startup to first result | 1309.175 / 1654.216 / 1343.581 | 1333.007 / 1816.964 / 1397.443 |
+| Warm status (192 reads per arm) | 17.258 / 34.096 / 20.546 | 9.834 / 21.257 / 11.665 |
+
+Baseline status, first fresh evidence, ordinary dirty status and promoted status matched. Direct Git probes matched OID/subject/body for an empty-message root, multi-line body, ISO-8859-1 input with UTF-8 and ISO-8859-1 output, a merge and detached HEAD. Missing-object reads both failed with exit 128 and `fatal: bad object HEAD`. An unborn HEAD also failed closed in both, but the combined query reported `fatal: bad revision 'HEAD'` rather than the old `rev-parse` ambiguity or `log` no-commits diagnostics (the old parallel reads can surface either). The prototype demonstrates a warm polling win, not exact error parity or a total startup win. The open-time difference precedes the read, so it does not identify a startup regression caused by the query. Retain the existing implementation. Reproduce the metadata cases with `node scripts/audit-status-metadata.mjs` and the timings with `node scripts/audit-status-metadata.mjs --timing` from a checkout containing PR #8.
+
+**Earlier dispatch rejected.** The reviewer measured warm fresh p50 decreasing from 98.643 to 76.430 ms back-to-back and from 66.654 to 56.340 ms at 125 ms, but their prototype also changed opening time even though its hook was installed after open and status. The local controlled rerun (`node scripts/audit-test-dispatch.mjs`) used eight normal/early pairs and eight normal/normal negative-control pairs **per schedule**, serial fresh processes, four AB and four BA pairs per comparison, and balanced the order of treatment and control blocks. Each child ran 12 measured fresh variants after its first result. Every pair matched exact baseline diagnostics, candidate diagnostics, deltas and test evidence. The experiment used the project four-CPU Xeon and Node v24.24.0.
+
+| Pause and pair type | Warm A → B (ms, p50 / p95 / mean) | B faster | Open A → B (ms, p50 / p95 / mean) |
+| --- | --- | ---: | --- |
+| 0 ms, normal / early | 95.702/125.464/97.915 → 99.098/147.899/102.798 | 42/96 | 1119.960/1505.230/1162.006 → 1069.863/1585.683/1148.507 |
+| 0 ms, normal / normal | 98.505/133.237/100.057 → 100.942/149.860/105.093 | 38/96 | 1055.820/1292.601/1101.757 → 1071.350/1590.357/1177.662 |
+| 125 ms, normal / early | 87.786/122.546/92.739 → 80.650/147.492/89.102 | 60/96 | 1317.573/1574.252/1350.654 → 1371.265/1489.489/1330.356 |
+| 125 ms, normal / normal | 86.083/127.263/91.118 → 89.187/147.345/96.283 | 42/96 | 1239.855/1667.963/1309.332 → 1348.626/2257.430/1472.468 |
+
+| Pause and pair type | AB order warm A → B (ms, p50 / p95 / mean) | BA order warm A → B (ms, p50 / p95 / mean) |
+| --- | --- | --- |
+| 0 ms, normal / early | 95.049/126.789/99.497 → 96.445/123.242/97.704 | 95.702/115.639/96.333 → 105.848/165.317/107.892 |
+| 0 ms, normal / normal | 93.599/130.554/94.825 → 92.981/138.694/99.499 | 101.299/141.960/105.289 → 113.311/153.497/110.687 |
+| 125 ms, normal / early | 83.337/122.546/92.414 → 79.816/147.492/89.148 | 92.507/112.421/93.065 → 81.979/135.965/89.056 |
+| 125 ms, normal / normal | 82.551/113.856/87.680 → 85.185/118.162/90.315 | 88.721/127.670/94.555 → 97.385/149.408/102.250 |
+
+Identical A/A code showed timing shifts, including before any hook could run. Earlier dispatch worsened the back-to-back median and both aggregate p95s. More importantly, cancellation at both `applying_patch` and `running_tests` left **0 posts, 0 live workers, 0 cache entries** on the unchanged path. The prototype left **3 posts, 0 live workers, 0 cache entries** at both stages: cleanup worked, but cancellation could no longer prevent dispatch. No dispatch-before-compilation variant was adopted; waiting for the existing last cancellable event before posting foregoes the overlap measured here. A future design would have to preserve that event and cancellation behavior and demonstrate a repeatable gain without a worse tail.
 
 ## Independent audit: Round 4 response
 
@@ -142,6 +189,10 @@ The guard prototype omits cross-process coordination and uses file metadata rath
 | Retain independent Docker checks | Preserve per-check isolation, resource limits and timeout behavior. | The prototype saves a launch and reduces the median but worsens p95 under this trial; separate startup and compiler costs remain. | Shared container and timeout change failure behavior; revisit with separate child deadlines, abort cleanup and full parity on failed/custom runs before adoption. |
 
 ## Limits and next experiments
+
+The three-worker cap is a per-process thread-count bound, not a global memory, queue-size, or fairness guarantee. Independent Node processes have independent pools. Measure admission latency, peak RSS, and completed validations per second under sustained mixed traffic before making throughput or fairness claims.
+
+For a stronger tail comparison, use quiet hosts and more observations, randomize order in blocks by load and time of day, and choose a practical regression threshold in advance. Measure import, open, and worker setup separately before assigning a startup change to one component. Recheck evidence parity after upgrading the recorded Node or TypeScript toolchain.
 
 No timing run proves a universal lower bound. For fixed, measured before-queued and after-done windows their means add, and eliminating everything between them cannot beat their sum **if those windows stay unchanged**. For the reviewer profile reproduced above, 5.4072 + 5.6232 = 11.0304 ms of 11.1748 ms; that conditional upper limit on further **memoized replay** speedup by removing intervening work is about 1.013×. It says nothing about new-content compiler or test cost.
 

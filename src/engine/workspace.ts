@@ -144,7 +144,7 @@ export class Workspace {
   }
 
   private static worktreeStatus(main: string) {
-    return git(["--no-optional-locks", "status", "--short"], main);
+    return git(["--no-optional-locks", "status", "--short", "--untracked-files=normal"], main);
   }
 
   private worktreeStatus() {
@@ -216,7 +216,7 @@ export class Workspace {
 
   private async validationBase(fast: boolean) {
     if (fast) {
-      const output = await git(["--no-optional-locks", "status", "--porcelain=v2", "--branch"], this.main);
+      const output = await git(["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal"], this.main);
       const lines = output.split("\n");
       const commit = /^# branch\.oid ([a-f0-9]{40}|[a-f0-9]{64})$/.exec(lines[0])?.[1];
       if (commit === this.baselineCommit) {

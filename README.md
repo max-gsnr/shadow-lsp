@@ -50,12 +50,12 @@ Set `SHADOWLSP_LEGACY_RUNNER=1` to always use real worktrees and subprocesses. I
 
 | Warm workload | Project Xeon, 4 logical CPUs | Independent Round 4 reviewer Xeon, 8 logical CPUs |
 | --- | ---: | ---: |
-| Fresh legacy | 1742.883 / 3141.442 / 1889.390 | 1173.435 / 2043.097 / 1297.897 |
-| Fresh optimized | 81.700 / 119.997 / 88.002 | 69.971 / 104.311 / 75.515 |
-| Memoized replay (skips compiler and tests) | 11.093 / 17.619 / 12.020 | 12.549 / 23.892 / 13.733 |
-| Custom Docker (one candidate) | 2577.520 / 3025.322 / 2602.303 | 2833.905 / 5368.229 / 3110.654 |
+| Fresh legacy | 1833.554 / 2321.483 / 1884.457 | 1173.435 / 2043.097 / 1297.897 |
+| Fresh optimized | 94.816 / 166.903 / 110.163 | 69.971 / 104.311 / 75.515 |
+| Memoized replay (skips compiler and tests) | 11.893 / 23.581 / 14.866 | 12.549 / 23.892 / 13.733 |
+| Custom Docker (one candidate) | 2854.309 / 4310.487 / 2939.544 | 2833.905 / 5368.229 / 3110.654 |
 
-The project 4-CPU Xeon measured paired fresh warm p50 ratios of **18.727×, 20.971× and 22.856×**. The independent reviewer's 8-CPU Xeon measured **15.937–18.533×** across its three pairs. These are observations on those hosts and that schedule, not a general speedup range. Run `SHADOWLSP_BENCH_IDLE_MS=125 SHADOWLSP_BENCH_DOCKER=1 npm run bench` to reproduce the workload and calculate your own paired ratios. See [the performance decision log](PERFORMANCE_DECISION_LOG.md) for the exact environments, cold-start comparison, methodology and limitations.
+The project 4-CPU Xeon measured paired fresh warm p50 ratios of **20.186×, 11.837× and 21.065×**. The independent reviewer's 8-CPU Xeon measured **15.937–18.533×** across its three Round 4 pairs. These are observations on those hosts and that schedule, not a general speedup range. Run `SHADOWLSP_BENCH_IDLE_MS=125 SHADOWLSP_BENCH_DOCKER=1 npm run bench` to reproduce the workload and calculate your own paired ratios. See [the performance decision log](PERFORMANCE_DECISION_LOG.md) for the exact environments, cold-start comparison, methodology and limitations.
 
 ## API
 

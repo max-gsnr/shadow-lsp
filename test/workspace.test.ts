@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { sourceFile } from "../src/engine/candidates.ts";
+import { diagnosticDelta, git, parseDiagnostics } from "../src/engine/checks.ts";
+import { Workspace } from "../src/engine/workspace.ts";
+import type { CandidateEvent } from "../src/engine/workspace.ts";
+
+test("diagnostics compare by content and count duplicates, not shifted lines", () => {
+  assert.deepEqual(parseDiagnostics(""), []);
+  const baseline = parseDiagnostics("queue.ts(3,2): error TS2322: Wrong type\n  With more detail\nqueue.ts(4,2): error TS2322: Wrong type\n  With more detail\n");
+  const current = parseDiagnostics("queue.ts(5,2): error TS2322: Wrong type\n  With more detail\nwarning TS1234: A warning\n");
+  assert.deepEqual(diagnosticDelta(baseline, current), {
+    errorDelta: -1, warningDelta: 1, fixedDiagnostics: [baseline[1]], newDiagnostics: [current[1]],
+  });
+});
+
+test("competing worktrees validate in parallel; promotion and reset update only the sample", async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-test-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const workspace = await Workspace.open(runtime);
+  const before = await workspace.getMainWorkspaceStatus();
+  const readMain = () => readFile(join(workspace.main, sourceFile), "utf8");
+  const original = await readMain();
+  assert.equal(before.baselineDiagnostics.length, 3);
+  assert.equal(before.untouched, true);
+
+  const events: CandidateEvent[] = [];
+  let inFlight: Promise<string[]> | undefined;
+  const validation = await workspace.runCandidates(workspace.candidates, (event) => {
+    events.push(event);
+    if (event.step === "running_lsp" && !inFlight) {
+      inFlight = Promise.all([readMain(), git(["status", "--short"], workspace.main), git(["rev-parse", "HEAD"], workspace.main)]);
+    }
+  });
+
+  const firstTest = events.findIndex((event) => event.step === "running_tests");
+  assert.deepEqual(events.slice(0, firstTest).filter((event) => event.step === "creating_worktree").map((event) => event.candidateId), ["a", "b", "c"]);
+  assert.deepEqual(await inFlight, [original, "", before.commit]);
+  assert.equal(validation.mainUntouched, true);
+  assert.deepEqual(await workspace.getMainWorkspaceStatus(), before);
+  assert.deepEqual(validation.results.map((result) => [
+    result.step, result.delta?.errorDelta, result.delta?.warningDelta, result.tests?.passed, result.tests?.failed,
+  ]), [["done", -3, 0, 5, 0], ["done", -1, 0, 4, 1], ["done", -3, 0, 4, 1]], validation.results.map((result) => result.message).filter(Boolean).join("; "));
+  assert.equal(validation.results[1].delta?.newDiagnostics.length, 1);
+  assert.equal(validation.results[2].tests?.cases.find((result) => !result.passed)?.name, "rejects new tasks at capacity");
+  assert.equal((await git(["worktree", "list", "--porcelain"], workspace.main)).split("\n").filter((line) => line.startsWith("worktree ")).length, 1);
+
+  const promotion = await workspace.promoteCandidate(workspace.candidates[0], validation);
+  assert.equal(promotion.workspace.promoted, "Strict Type-Safe Fix");
+  assert.equal(promotion.workspace.clean, true);
+  assert.equal(promotion.workspace.untouched, false);
+  assert.notEqual(promotion.workspace.commit, before.commit);
+  assert.deepEqual(promotion.workspace.diagnostics, []);
+  assert.equal(promotion.tests.passed, 5);
+  assert.notEqual(await readMain(), original);
+  assert.deepEqual((await (await Workspace.open(runtime)).getMainWorkspaceStatus()).diagnostics, []);
+  await assert.rejects(workspace.runCandidates(workspace.candidates), /Reset to the clean baseline/);
+  assert.deepEqual(await workspace.resetMainWorkspace(), before);
+  assert.equal(await readMain(), original);
+});
+
+test("empty selections and off-target patches are rejected without changing the sample", async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-rejection-test-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const workspace = await Workspace.open(runtime);
+  assert.throws(() => workspace.select([]), /Select at least one/);
+  assert.throws(() => workspace.select([], ""), /non-empty/);
+  const patch = [
+    "diff --git a/package.json b/package.json", "--- a/package.json", "+++ b/package.json",
+    "@@ -1 +1 @@", '-{ "name": "dispatch-queue", "private": true, "type": "module" }',
+    '+{ "name": "changed", "private": true, "type": "module" }', "",
+  ].join("\n");
+  const [candidate] = workspace.select([], patch);
+  const run = await workspace.runCandidates([candidate]);
+  assert.equal(run.results[0].step, "error");
+  assert.match(run.results[0].message ?? "", /may modify only src\/task-queue\.ts/);
+  assert.equal(run.mainUntouched, true);
+  await assert.rejects(workspace.promoteCandidate(candidate, run), /Only a completed candidate/);
+});
+
+test("custom TypeScript runs and promotes through the Docker sandbox", { skip: process.env.SHADOWLSP_TEST_DOCKER !== "1" }, async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-custom-test-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const workspace = await Workspace.open(runtime);
+  const [candidate] = workspace.select([], workspace.candidates[0].patch);
+  const run = await workspace.runCandidates([candidate]);
+  assert.equal(run.results[0].step, "done", run.results[0].message);
+  assert.equal(run.results[0].delta?.errorDelta, -3);
+  assert.equal(run.results[0].tests?.passed, 5);
+  assert.equal(run.mainUntouched, true);
+  const promotion = await workspace.promoteCandidate(candidate, run);
+  assert.equal(promotion.tests.passed, 5);
+  assert.deepEqual((await (await Workspace.open(runtime)).getMainWorkspaceStatus()).diagnostics, []);
+  assert.equal((await workspace.resetMainWorkspace()).untouched, true);
+});

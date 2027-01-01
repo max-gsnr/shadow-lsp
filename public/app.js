@@ -65,10 +65,22 @@ function renderWorkspace() {
     current.textContent = "Diagnostics unavailable";
     current.className = "pill muted";
   }
+  $("current-diagnostics-ref").textContent = "main @ " + workspace.commit.slice(0, 8);
+  $("current-list").replaceChildren(...(workspace.diagnostics?.length ? diagnosticsList(workspace.diagnostics)
+    : [el("li", "", workspace.diagnostics ? "No TypeScript diagnostics." : "No current diagnostics available.")]));
+  const historical = workspace.commit !== workspace.baselineCommit || !workspace.clean;
+  const panel = $("baseline-panel");
+  if (panel.hidden || !historical) $("baseline-history").open = false;
+  panel.hidden = !historical;
+  $("baseline-ref").textContent = "Original commit " + workspace.baselineCommit.slice(0, 8) + " · not current main";
   const baseline = workspace.baselineDiagnostics;
   $("baseline-errors").textContent = baseline.filter((item) => item.severity === "error").length + " errors";
   $("baseline-warnings").textContent = baseline.filter((item) => item.severity === "warning").length + " warnings";
   $("baseline-list").replaceChildren(...diagnosticsList(baseline));
+}
+
+function acceptsCandidate(id) {
+  return state.workspace?.clean && (id === "custom" || state.workspace.untouched);
 }
 
 function details(key, name, open, content) {
@@ -99,7 +111,7 @@ function renderCards() {
     const input = el("input");
     input.type = "checkbox";
     input.checked = state.selected.has(candidate.id);
-    input.disabled = state.busy;
+    input.disabled = state.busy || !acceptsCandidate(candidate.id);
     input.setAttribute("aria-label", "Include " + candidate.name);
     input.addEventListener("change", () => {
       if (input.checked) state.selected.add(candidate.id);
@@ -119,7 +131,10 @@ function renderCards() {
     const metricsBottom = el("div", "metrics-bottom");
     metricsBottom.append(pill(result?.tests ? (result.tests.failed ? "warn" : "good") : "muted", result?.tests ? result.tests.cases.filter((item) => item.passed).length + "/" + result.tests.cases.length + " cases passed" : "Tests pending"),
       el("code", "", result?.timings?.totalMs !== undefined ? (result.timings.totalMs / 1000).toFixed(2) + "s" : "—"));
-    metrics.append(el("div", "metric-label mono", "DIAGNOSTIC DELTA"), numbers, metricsBottom);
+    const deltaLabel = result?.baseCommit
+      ? "DELTA VS " + (result.baseCommit === state.workspace.commit ? "MAIN " : "PREVIOUS MAIN ") + result.baseCommit.slice(0, 8)
+      : "DIAGNOSTIC DELTA";
+    metrics.append(el("div", "metric-label mono", deltaLabel), numbers, metricsBottom);
     const timeline = el("ol", "timeline");
     const phase = steps.indexOf(result?.step);
     for (let i = 1; i <= 4; i++) {
@@ -155,7 +170,7 @@ function renderCards() {
     card.append(panels);
     if (done) {
       const promote = el("button", passed ? "primary promote" : "secondary promote", "Promote to main workspace");
-      promote.disabled = state.busy || !state.unchanged || !state.workspace.untouched;
+      promote.disabled = state.busy || !state.unchanged || !state.workspace.clean || result.baseCommit !== state.workspace.commit;
       if (hasIssues) promote.textContent = "Promote with issues…";
       promote.addEventListener("click", () => promoteCandidate(candidate, hasIssues));
       card.append(promote);
@@ -165,10 +180,11 @@ function renderCards() {
 }
 
 function renderControls() {
-  $("run").disabled = state.busy || !state.workspace?.untouched || !state.selected.size;
+  $("run").disabled = state.busy || ![...state.selected].some(acceptsCandidate);
   $("reset").disabled = state.busy || !state.workspace?.clean;
   $("open-custom").disabled = state.busy || !state.workspace;
   $("open-custom").lastChild.textContent = state.customPatch ? " Edit custom patch" : " Custom patch";
+  $("candidate-context").hidden = !state.workspace?.clean || state.workspace.untouched;
 }
 
 function render() {
@@ -189,7 +205,7 @@ async function validate() {
   notice("Creating isolated worktrees…");
   let started = false;
   try {
-    const body = { candidateIds: [...state.selected].filter((id) => id !== "custom") };
+    const body = { candidateIds: [...state.selected].filter((id) => id !== "custom" && acceptsCandidate(id)) };
     if (state.selected.has("custom")) body.customPatch = state.customPatch;
     const { runId } = await api("/api/runs", body);
     started = true;
@@ -269,14 +285,61 @@ $("reset").addEventListener("click", async () => {
   }
 });
 
-$("open-custom").addEventListener("click", () => {
+function showWorkspaceFiles(files) {
+  const panel = $("workspace-file-panel");
+  const tabs = files.map(({ path, content }, i) => {
+    const tab = el("button", "", path);
+    tab.type = "button";
+    tab.id = "workspace-file-tab-" + i;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-controls", panel.id);
+    tab.addEventListener("click", () => {
+      for (const button of tabs) {
+        button.setAttribute("aria-selected", String(button === tab));
+        button.tabIndex = button === tab ? 0 : -1;
+      }
+      panel.removeAttribute("aria-label");
+      panel.setAttribute("aria-labelledby", tab.id);
+      $("workspace-file-content").textContent = content || "(empty file)";
+      panel.scrollTo(0, 0);
+    });
+    tab.addEventListener("keydown", (event) => {
+      const next = { ArrowLeft: (i + tabs.length - 1) % tabs.length, ArrowRight: (i + 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      tabs[next].click();
+      tabs[next].focus();
+    });
+    return tab;
+  });
+  $("file-tabs").replaceChildren(...tabs);
+  tabs[0]?.click();
+}
+
+$("open-custom").addEventListener("click", async () => {
   $("patch").value = state.customDraft ?? state.customPatch;
   $("remove-custom").hidden = !state.customPatch;
   const docker = state.workspace.customPatch;
   $("docker-status").textContent = docker?.message ?? "";
   $("docker-status").className = "pill " + (docker?.available ? "good" : "warn");
+  $("starter-patch").disabled = !state.workspace.untouched;
   renderPatchError();
   $("custom-dialog").showModal();
+  $("file-tabs").replaceChildren();
+  $("workspace-file-panel").removeAttribute("aria-labelledby");
+  $("workspace-file-panel").setAttribute("aria-label", "Workspace file contents");
+  $("workspace-files-ref").textContent = "Read-only";
+  $("workspace-file-content").textContent = "Loading workspace files…";
+  const request = api("/api/workspace/files");
+  $("custom-dialog").fileRequest = request;
+  try {
+    const { commit, files } = await request;
+    if ($("custom-dialog").fileRequest !== request) return;
+    $("workspace-files-ref").textContent = "Read-only · main @ " + commit.slice(0, 8);
+    showWorkspaceFiles(files);
+  } catch (error) {
+    if ($("custom-dialog").fileRequest === request) $("workspace-file-content").textContent = "Unable to load workspace files: " + error.message;
+  }
 });
 function renderPatchError() {
   const oversized = patchTooLarge($("patch").value);

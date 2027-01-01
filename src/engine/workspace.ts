@@ -14,6 +14,7 @@ type Delta = ReturnType<typeof diagnosticDelta>;
 export interface CandidateEvent {
   candidateId: string;
   step: Step;
+  baseCommit?: string;
   timings?: Partial<Timings>;
   diagnostics?: Diagnostic[];
   delta?: Delta;
@@ -115,6 +116,18 @@ export class Workspace {
     return withRepoLock(this.root, () => this.readMainWorkspaceStatus());
   }
 
+  getWorkspaceFiles() {
+    return withRepoLock(this.root, async () => {
+      const commit = await git(["rev-parse", "HEAD"], this.main);
+      const files = await Promise.all([sourceFile, "test/task-queue.test.mjs"].map(async (path) => {
+        const result = await command("git", ["show", commit + ":" + path], this.main);
+        if (result.code) throw new Error("Unable to read " + path + " from main");
+        return { path, content: result.stdout };
+      }));
+      return { commit, files };
+    });
+  }
+
   private async readMainWorkspaceStatus() {
     const [status, commit, subject, body] = await Promise.all([
       this.worktreeStatus(), git(["rev-parse", "HEAD"], this.main),
@@ -167,12 +180,17 @@ export class Workspace {
         return this.readMainWorkspaceStatus();
       });
       signal?.throwIfAborted();
-      if (!status.untouched) throw new Error("Reset to the clean baseline before validating candidates");
+      if (!status.clean) throw new Error("Restore the uncommitted changes before validating candidates");
+      if (status.commit !== this.baselineCommit && candidates.some((candidate) => candidate.id !== customId)) {
+        throw new Error("Reset to the clean baseline before validating built-in candidates, or use a custom patch against current main");
+      }
+      const reference = status.diagnostics;
+      if (!reference) throw new Error("Current main diagnostics are unavailable. Check Docker or reset the workspace.");
       for (const candidate of candidates) emit({ candidateId: candidate.id, step: "queued" });
-      const results = await Promise.all(candidates.map((candidate) => this.runCandidate(candidate, status.commit, emit, signal)));
+      const results = await Promise.all(candidates.map((candidate) => this.runCandidate(candidate, status.commit, reference, emit, signal)));
       signal?.throwIfAborted();
       const after = await this.getMainWorkspaceStatus();
-      return { results, baseCommit: status.commit, mainUntouched: after.untouched && after.commit === status.commit };
+      return { results, baseCommit: status.commit, mainUntouched: after.clean && after.commit === status.commit };
     } finally {
       this.activeRuns--;
     }
@@ -196,14 +214,14 @@ export class Workspace {
     }
   }
 
-  private async runCandidate(candidate: Candidate, base: string, emit: (event: CandidateEvent) => void, signal?: AbortSignal) {
+  private async runCandidate(candidate: Candidate, baseCommit: string, reference: Diagnostic[], emit: (event: CandidateEvent) => void, signal?: AbortSignal) {
     const start = performance.now();
     const timings: Partial<Timings> = {};
     let temp: string | undefined;
     let worktree: string | undefined;
     let result: CandidateEvent = { candidateId: candidate.id, step: "error" };
     const step = (next: Step, data: Partial<CandidateEvent> = {}) => {
-      const event = { candidateId: candidate.id, step: next, timings: { ...timings }, ...data };
+      const event = { candidateId: candidate.id, step: next, baseCommit, timings: { ...timings }, ...data };
       emit(event);
       return event;
     };
@@ -213,7 +231,7 @@ export class Workspace {
       const candidatePath = join(temp, "checkout");
       await withRepoLock(this.root, async () => {
         signal?.throwIfAborted();
-        await git(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", candidatePath, base], this.main);
+        await git(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", candidatePath, baseCommit], this.main);
       });
       worktree = candidatePath;
       await symlink(join(projectRoot, "node_modules"), join(worktree, "node_modules"), "dir");
@@ -226,7 +244,7 @@ export class Workspace {
       phase = performance.now();
       const sandbox = candidate.id === customId;
       const diagnostics = await diagnose(worktree, sandbox, signal);
-      const delta = diagnosticDelta(this.baseline, diagnostics);
+      const delta = diagnosticDelta(reference, diagnostics);
       timings.lspMs = Math.round(performance.now() - phase);
       step("running_tests", { diagnostics, delta });
       phase = performance.now();
@@ -280,7 +298,8 @@ export class Workspace {
     return this.updateMain(async () => {
       signal?.throwIfAborted();
       const status = await this.readMainWorkspaceStatus();
-      if (!status.untouched || status.commit !== validation.baseCommit) throw new Error("Main workspace changed; reset and run again");
+      if (!status.clean || status.commit !== validation.baseCommit) throw new Error("Main workspace changed; run validation again");
+      if (!status.diagnostics) throw new Error("Current main diagnostics are unavailable. Check Docker or reset the workspace.");
       const temp = await mkdtemp(join(this.root, "promote-"));
       try {
         await this.apply(candidate, this.main, join(temp, "candidate.patch"));
@@ -291,7 +310,7 @@ export class Workspace {
         if (!force && issues) throw new Error("Checks failed on main; promotion was rolled back");
         await Workspace.commit(this.main, "Promote " + candidate.name, candidate.id + (issues ? "\n\nPromoted-with-issues: yes" : ""));
         this.current = { commit: await git(["rev-parse", "HEAD"], this.main), diagnostics };
-        return { workspace: await this.readMainWorkspaceStatus(), tests, delta: diagnosticDelta(this.baseline, diagnostics) };
+        return { workspace: await this.readMainWorkspaceStatus(), tests, delta: diagnosticDelta(status.diagnostics, diagnostics) };
       } catch (error) {
         await git(["restore", "--source=HEAD", "--staged", "--worktree", "--", sourceFile], this.main);
         throw error;

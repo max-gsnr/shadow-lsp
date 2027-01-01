@@ -114,6 +114,29 @@ export function diagnosticDelta(baseline: Diagnostic[], current: Diagnostic[]) {
   };
 }
 
+function testFailureDetail(block: string, outputBeforeCase: string, cwd: string) {
+  const field = (key: string) => new RegExp("^  " + key + ": (?![|>])(.+)$", "m").exec(block)?.[1];
+  const unquote = (value: string) => value.startsWith("'") && value.endsWith("'")
+    ? value.slice(1, -1).replaceAll("''", "'") : value;
+  const multiline = /^  error: [|>][-+]?\n((?:    [^\n]*\n)+)/m.exec(block)?.[1];
+  const diff = multiline?.split("\n").map((line) => line.trim());
+  const marker = diff?.indexOf("+ actual - expected") ?? -1;
+  const diffValue = (prefix: string) => marker === -1 ? undefined
+    : diff?.slice(marker + 1).find((line) => line.startsWith(prefix))?.slice(prefix.length);
+  const expected = diffValue("- ") ?? field("expected");
+  const actual = diffValue("+ ") ?? field("actual");
+  const display = (value: string) => value === "~" ? "null" : value;
+  if (expected !== undefined && actual !== undefined) {
+    return publicError("Expected " + display(expected) + " / received " + display(actual), cwd).slice(0, 2048);
+  }
+  const message = unquote(field("error") ?? "") || multiline?.trim().split("\n")[0] || "";
+  if (!message || message === "test failed") {
+    const runtimeError = [...outputBeforeCase.matchAll(/^# (\w*Error: .+)$/gm)].at(-1)?.[1];
+    if (runtimeError) return publicError(runtimeError, cwd).slice(0, 2048);
+  }
+  return publicError(message || "The test did not pass.", cwd).slice(0, 2048);
+}
+
 export async function runTargetedTests(cwd: string, sandbox = false, signal?: AbortSignal) {
   const result = await check(cwd, sandbox, ["--test", "--test-reporter=tap", "test/task-queue.test.mjs"], signal);
   const rows = [...result.stdout.matchAll(/^(ok|not ok) \d+ - (.+)$/gm)];
@@ -122,13 +145,8 @@ export async function runTargetedTests(cwd: string, sandbox = false, signal?: Ab
     const passed = status === "ok";
     if (passed) return { name: publicError(name), passed };
     const block = result.stdout.slice(row.index + row[0].length, rows[index + 1]?.index);
-    const details = [...block.matchAll(/^  (error|expected|actual|operator): (?![|>])(.+)$/gm)]
-      .map(([, key, value]) => key + ": " + publicError(value, cwd));
-    const multiline = /^  error: [|>][-+]?\n((?:    [^\n]*\n)+)/m.exec(block)?.[1];
-    if (multiline) details.unshift("error: " + publicError(multiline.trim().slice(0, 2048), cwd));
-    const runtimeError = /^# (?:\w*Error): .+$/m.exec(result.stdout)?.[0].slice(2);
-    if (runtimeError && !details.some((item) => item.startsWith("expected:"))) details.unshift(publicError(runtimeError, cwd));
-    return { name: publicError(name), passed, detail: details.length ? details.join("\n") : "The test did not pass." };
+    const before = result.stdout.slice(rows[index - 1]?.index ?? 0, row.index);
+    return { name: publicError(name), passed, detail: testFailureDetail(block, before, cwd) };
   });
   const failures = cases.filter((test) => !test.passed).length;
   if (result.code || failures || !cases.length) {

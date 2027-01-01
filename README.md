@@ -52,12 +52,15 @@ On first use, the runner initializes `sample-template/` as a separate Git reposi
 | Method and path | Behavior |
 | --- | --- |
 | `GET /api/status` | Main commit and cleanliness, baseline and current diagnostics, available candidates |
+| `GET /api/workspace/files` | Commit and exact contents of the sample source and test files at current main HEAD |
 | `POST /api/runs` | Start a run with `{"candidateIds":["a","b","c"]}`; optional `customPatch` is a unified diff |
 | `GET /api/runs/:runId/stream` | SSE candidate steps, diagnostic deltas, test results, and completion; replays earlier events |
 | `POST /api/runs/:runId/promote/:candidateId` | Promote a completed candidate and re-verify main; requires `{"force":true}` to accept failed checks |
 | `POST /api/reset` | Restore the generated main repository to the baseline |
 
 Send JSON on POST requests (an empty object for normal promotion and reset). Run history is in memory; promoted commits persist in the generated repository.
+
+Diagnostic deltas compare against the main commit used to create the shadow worktrees. The custom patch editor shows the source and tests for current main, including after a promotion. Built-in patches and the starter diff target the original commit; reset to replay them.
 
 ## Checks
 

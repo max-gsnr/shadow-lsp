@@ -46,7 +46,9 @@ Selected completed patch → main checkout → re-verify → commit
 
 On first use, the runner initializes `sample-template/` as a separate Git repository in `.shadow-lsp-runtime/sample-repo/`. The optimized runner checks the built-in patches against a reviewed immutable snapshot and can reuse matching results in the same server process. The main checkout is checked before and after every validation, including cache hits. Unrecognized input uses the worktree path; custom patches are never executed in a worker or cached and run only in Docker. Promotion reapplies the validated diff and rechecks main before committing; reset returns to the tagged baseline.
 
-Set `SHADOWLSP_LEGACY_RUNNER=1` to always use real worktrees and subprocesses. In the recorded equal-work benchmark, previously unseen built-in patches took **1877.421 ms → 109.704 ms at warm p50 (17.114×)**, with both runners executing the compiler and tests and producing identical evidence. **Memoized replay** of the three unchanged built-ins took **11.735 ms p50** separately; it skips those checks and is not an equal-work speedup. See [the performance decision log](PERFORMANCE_DECISION_LOG.md) for the measured ranges, machine, and methodology.
+Set `SHADOWLSP_LEGACY_RUNNER=1` to always use real worktrees and subprocesses. On the reviewed TypeScript demo, previously unseen built-in patches ran **21.047–22.871× faster at warm p50** across three paired batches with 125 ms between requests. Both runners executed the compiler and tests and produced identical evidence. **Memoized replay** was measured separately at **10.697 ms p50**; it skips those checks. Neither result describes arbitrary TypeScript projects or Docker custom patches.
+
+Benchmark machine: Intel(R) Xeon(R) Processor, 4 available logical CPUs, 16,760,627,200 bytes RAM, Ubuntu 22.04.5 LTS (Linux 6.8.0-1060-aws x64), Node 24.24.0, npm 11.21.3, TypeScript 5.9.3, Git 2.56.1, Docker Engine 29.10.0 with `node:24-bookworm-slim` image `sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202`. See [the performance decision log](PERFORMANCE_DECISION_LOG.md) for the methodology and limitations.
 
 ## API
 
@@ -70,5 +72,5 @@ npm run typecheck
 npm test
 SHADOWLSP_TEST_DOCKER=1 npm test  # also exercise custom validation and promotion
 npm run bench                    # fresh patch parity and latency, plus separate memoized replay
-SHADOWLSP_BENCH_DOCKER=1 npm run bench  # also measure the separate custom Docker path
+SHADOWLSP_BENCH_IDLE_MS=125 SHADOWLSP_BENCH_DOCKER=1 npm run bench  # reproduce the recorded schedule and Docker measurements
 ```

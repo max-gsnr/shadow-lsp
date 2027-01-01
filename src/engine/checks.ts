@@ -142,10 +142,14 @@ export async function runTargetedTests(cwd: string, sandbox = false, signal?: Ab
   return parseTargetedTests(result, cwd);
 }
 
+export function targetedTestRows(stdout: string) {
+  return [...stdout.matchAll(/^(ok|not ok) (\d+) - (.+)$/gm)];
+}
+
 export function parseTargetedTests(result: { stdout: string; code: number }, cwd: string) {
-  const rows = [...result.stdout.matchAll(/^(ok|not ok) \d+ - (.+)$/gm)];
+  const rows = targetedTestRows(result.stdout);
   const cases = rows.map((row, index): { name: string; passed: boolean; detail?: string } => {
-    const [, status, name] = row;
+    const [, status, , name] = row;
     const passed = status === "ok";
     if (passed) return { name: publicError(name), passed };
     const block = result.stdout.slice(row.index + row[0].length, rows[index + 1]?.index);

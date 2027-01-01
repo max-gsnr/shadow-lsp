@@ -44,13 +44,13 @@ async function main() {
   }
   await watchNpmParent();
   abort.signal.throwIfAborted();
-  const workspace = await Workspace.open();
-  abort.signal.throwIfAborted();
   if (reset) {
-    const status = await workspace.resetMainWorkspace();
-    console.log("Baseline restored:", status.commit.slice(0, 8));
+    const commit = await Workspace.resetRuntime(abort.signal);
+    console.log("Baseline restored:", commit.slice(0, 8));
     return;
   }
+  const workspace = await Workspace.open();
+  abort.signal.throwIfAborted();
   const candidates = id && args[0] !== "run" ? workspace.select([id]) : workspace.candidates;
   const winner = id ? workspace.select([id])[0] : undefined;
   const validation = await workspace.runCandidates(candidates, undefined, abort.signal);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readdir, rm, utimes } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -38,6 +38,44 @@ async function until<T>(read: () => Promise<T | undefined>) {
   }
   throw new Error("Timed out waiting for the process");
 }
+
+test("idle trusted workers do not hold a CLI process open", async (t) => {
+  const runtime = await createRuntime(t);
+  const check = [
+    'import assert from "node:assert/strict";',
+    'import { Workspace } from "./src/engine/workspace.ts";',
+    'const workspace = await Workspace.open(undefined, "default");',
+    'await workspace.resetMainWorkspace();',
+    'assert.equal(workspace.getWorkerReserveStats()?.idle, 3);',
+    'assert.ok(!process.getActiveResourcesInfo().includes("MessagePort"));',
+  ].join("\n");
+  const result = await start(t, runtime, "--input-type=module", ["-e", check]).result;
+  assert.equal(result.code, 0, result.stderr);
+});
+
+test("CLI reset initializes an empty runtime, sweeps orphans, and refuses a dirty workspace", async (t) => {
+  const runtime = await createRuntime(t);
+  const reset = () => start(t, runtime, "src/cli.ts", ["--reset"]).result;
+  const first = await reset();
+  assert.equal(first.code, 0, first.stderr);
+  assert.match(first.stdout, /^Baseline restored: [a-f0-9]{8}$/m);
+  const repo = join(runtime, "sample-repo");
+  assert.equal(await git(["rev-parse", "HEAD"], repo), await git(["rev-parse", "shadowlsp-baseline"], repo));
+
+  const orphan = join(runtime, "run-abcdef");
+  await mkdir(orphan);
+  await git(["worktree", "add", "--detach", join(orphan, "checkout"), "HEAD"], repo);
+  const clean = await reset();
+  assert.equal(clean.code, 0, clean.stderr);
+  await assert.rejects(access(orphan), { code: "ENOENT" });
+
+  const dirtyFile = join(repo, "uncommitted.txt");
+  await writeFile(dirtyFile, "keep me");
+  const dirty = await reset();
+  assert.equal(dirty.code, 1);
+  assert.match(dirty.stderr, /Move or restore uncommitted files/);
+  await access(dirtyFile);
+});
 
 test("the HTTP API recovers after oversized and unavailable-sandbox requests", async (t) => {
   const runtime = await createRuntime(t);

@@ -36,6 +36,7 @@ export const maxPatchBytes = 32_768;
 const baselineTag = "shadowlsp-baseline";
 const baselineSubject = "Baseline sample workspace";
 const unsigned = ["-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"];
+const runtimePath = () => process.env.SHADOWLSP_RUNTIME ?? join(projectRoot, ".shadow-lsp-runtime");
 export type ValidationMode = "legacy" | "compiler" | "virtual" | "cache" | "default";
 type Shadow = NonNullable<Awaited<ReturnType<typeof openTrustedShadow>>>;
 
@@ -67,7 +68,7 @@ export class Workspace {
     this.current = { commit: baselineCommit, diagnostics: baseline };
   }
 
-  static async open(runtime = process.env.SHADOWLSP_RUNTIME ?? join(projectRoot, ".shadow-lsp-runtime"), mode: ValidationMode = process.env.SHADOWLSP_LEGACY_RUNNER === "1" ? "legacy" : "default") {
+  static async open(runtime = runtimePath(), mode: ValidationMode = process.env.SHADOWLSP_LEGACY_RUNNER === "1" ? "legacy" : "default") {
     const root = resolve(runtime);
     const template = join(projectRoot, "sample-template");
     const main = join(root, "sample-repo");
@@ -75,7 +76,20 @@ export class Workspace {
     return withRepoLock(root, () => Workspace.initialize(root, main, template, mode));
   }
 
-  private static async initialize(root: string, main: string, template: string, mode: ValidationMode) {
+  static async resetRuntime(signal?: AbortSignal) {
+    const root = resolve(runtimePath());
+    const main = join(root, "sample-repo");
+    await mkdir(root, { recursive: true });
+    return withRepoLock(root, async () => {
+      const commit = await Workspace.initializeRepository(main, join(projectRoot, "sample-template"));
+      signal?.throwIfAborted();
+      await Workspace.restoreBaseline(main, commit);
+      await sweepShadows(root, main);
+      return commit;
+    });
+  }
+
+  private static async initializeRepository(main: string, template: string) {
     await mkdir(main, { recursive: true });
     try {
       await access(join(main, ".git"));
@@ -96,7 +110,11 @@ export class Workspace {
       }
       await git([...unsigned, "tag", baselineTag, rootCommit], main);
     }
-    const commit = await git(["rev-parse", "--verify", tagRef + "^{commit}"], main);
+    return git(["rev-parse", "--verify", tagRef + "^{commit}"], main);
+  }
+
+  private static async initialize(root: string, main: string, template: string, mode: ValidationMode) {
+    const commit = await Workspace.initializeRepository(main, template);
     await sweepShadows(root, main);
     const baselineSource = await readFile(join(template, sourceFile), "utf8");
     const workspace = new Workspace(root, baselineSource, [], commit, mode);
@@ -125,8 +143,17 @@ export class Workspace {
     return git([...unsigned, "-c", "user.name=ShadowLSP", "-c", "user.email=demo@shadowlsp.local", "-c", "core.hooksPath=/dev/null", "commit", "-m", subject, "-m", body], cwd);
   }
 
+  private static worktreeStatus(main: string) {
+    return git(["--no-optional-locks", "status", "--short"], main);
+  }
+
   private worktreeStatus() {
-    return git(["--no-optional-locks", "status", "--short"], this.main);
+    return Workspace.worktreeStatus(this.main);
+  }
+
+  private static async restoreBaseline(main: string, commit: string) {
+    if (await Workspace.worktreeStatus(main)) throw new Error("Move or restore uncommitted files in the generated sample before resetting");
+    await git(["reset", "--hard", commit], main);
   }
 
   getMainWorkspaceStatus() {
@@ -428,8 +455,7 @@ export class Workspace {
 
   async resetMainWorkspace() {
     return this.updateMain(async () => {
-      if (await this.worktreeStatus()) throw new Error("Move or restore uncommitted files in the generated sample before resetting");
-      await git(["reset", "--hard", this.baselineCommit], this.main);
+      await Workspace.restoreBaseline(this.main, this.baselineCommit);
       await this.sweep();
       this.current = { commit: this.baselineCommit, diagnostics: this.baseline };
       return this.readMainWorkspaceStatus();

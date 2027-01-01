@@ -53,10 +53,6 @@ function startWorker(onIdleExpiry = () => {}) {
   const env: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: "", NO_COLOR: "1" };
   delete env.NODE_TEST_CONTEXT;
   const worker = new Worker(workerCode, { eval: true, stdout: true, stderr: true, env, execArgv: [] });
-  worker.unref();
-  let stdout = "";
-  worker.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
-  worker.stderr.resume();
   let exited = false;
   let complete = false;
   worker.once("message", (message) => { complete = message === "complete"; });
@@ -69,6 +65,7 @@ function startWorker(onIdleExpiry = () => {}) {
     worker.once("exit", (code) => { clearTimeout(idle); exited = true; resolve(code); });
   });
   void finished.catch(() => {});
+  worker.unref();
   return {
     available: () => !exited,
     async run(cwd: string, test: string, source: string, signal?: AbortSignal) {
@@ -77,10 +74,13 @@ function startWorker(onIdleExpiry = () => {}) {
       const cancellation = signal ? AbortSignal.any([timeout, signal]) : timeout;
       const abort = () => { void worker.terminate(); };
       const testPath = join(cwd, testFile);
+      let stdout = "";
       worker.ref();
       cancellation.addEventListener("abort", abort, { once: true });
       try {
         cancellation.throwIfAborted();
+        worker.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+        worker.stderr.resume();
         worker.postMessage({ testPath, test, source, testUrl: pathToFileURL(testPath).href, sourceUrl: pathToFileURL(join(cwd, sourceFile)).href });
         const code = await finished;
         cancellation.throwIfAborted();

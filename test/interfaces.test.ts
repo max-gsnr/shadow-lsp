@@ -54,6 +54,18 @@ test("the HTTP API recovers after oversized and unavailable-sandbox requests", a
   const metadata = await (await fetch(base + "/api/status")).json();
   assert.equal(metadata.untouched, true);
   assert.equal(metadata.customPatch.available, false);
+  assert.equal((await fetch(base + "/favicon.ico")).status, 204);
+  const readFiles = async () => {
+    const response = await fetch(base + "/api/workspace/files");
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const original = await readFiles();
+  assert.equal(original.commit, metadata.commit);
+  assert.deepEqual(original.files.map((file: { path: string }) => file.path), ["src/task-queue.ts", "test/task-queue.test.mjs"]);
+  assert.match(original.files[0].content, /class TaskQueue/);
+  assert.match(original.files[1].content, /rejects new tasks at capacity/);
+  assert.ok(original.files.every((file: { content: string }) => file.content.endsWith("\n")));
   const invalid = await post("/api/runs", { customPatch: "x".repeat(32_769) });
   assert.equal(invalid.status, 400);
   const unavailable = await post("/api/runs", { customPatch: metadata.candidates[0].patch });
@@ -65,8 +77,8 @@ test("the HTTP API recovers after oversized and unavailable-sandbox requests", a
   const { runId } = await started.json();
   const events = await (await fetch(base + "/api/runs/" + runId + "/stream")).text();
   assert.match(events, /"mainUntouched":true/);
-  assert.match(events, /\+ null/);
-  assert.match(events, /- undefined/);
+  assert.match(events, /"detail":"Expected undefined \/ received null"/);
+  assert.doesNotMatch(events, /operator:|stack:|\+ null|- undefined/);
   const promotion = "/api/runs/" + runId + "/promote/b";
   const refused = await post(promotion, {});
   assert.equal(refused.status, 409);
@@ -76,9 +88,15 @@ test("the HTTP API recovers after oversized and unavailable-sandbox requests", a
   const result = await accepted.json();
   assert.equal(result.workspace.promotedWithIssues, true);
   assert.equal(result.workspace.diagnostics.length, 2);
+  assert.equal(result.workspace.baselineDiagnostics.length, 3);
+  const promoted = await readFiles();
+  assert.equal(promoted.commit, result.workspace.commit);
+  assert.notEqual(promoted.files[0].content, original.files[0].content);
+  assert.deepEqual(promoted.files[1], original.files[1]);
   const reset = await post("/api/reset", {});
   assert.equal(reset.status, 200);
   assert.equal((await reset.json()).diagnostics.length, 3);
+  assert.deepEqual(await readFiles(), original);
 });
 
 test("three CLI validations share one runtime and competing promotions serialize", async (t) => {

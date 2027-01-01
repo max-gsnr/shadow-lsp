@@ -90,6 +90,13 @@ const server = createServer(async (req, res) => {
       const [status, available] = await Promise.all([workspace.getMainWorkspaceStatus(), dockerAvailable()]);
       return send(res, 200, { ...status, customPatch: { available, maxBytes: maxPatchBytes, message: available ? "Docker sandbox ready" : dockerRequired } });
     }
+    if (req.method === "GET" && path === "/api/workspace/files") {
+      return send(res, 200, await workspace.getWorkspaceFiles());
+    }
+    if (req.method === "GET" && path === "/favicon.ico") {
+      res.writeHead(204, { "Cache-Control": "public, max-age=86400" });
+      return res.end();
+    }
     if (req.method === "POST" && path === "/api/runs") {
       const body = await readBody(req);
       let candidates: Candidate[];

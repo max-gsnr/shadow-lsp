@@ -139,5 +139,14 @@ test("custom TypeScript runs and promotes through the Docker sandbox", { skip: p
   const promotion = await workspace.promoteCandidate(candidate, run);
   assert.equal(promotion.tests.passed, 5);
   assert.deepEqual((await (await Workspace.open(runtime)).getMainWorkspaceStatus()).diagnostics, []);
+  const patch = await git(["diff", "HEAD", "HEAD^", "--", sourceFile], workspace.main);
+  const [followUp] = workspace.select([], patch);
+  const nextRun = await workspace.runCandidates([followUp]);
+  assert.equal(nextRun.mainUntouched, true);
+  assert.equal(nextRun.results[0].step, "done", nextRun.results[0].message);
+  assert.equal(nextRun.results[0].baseCommit, promotion.workspace.commit);
+  assert.equal(nextRun.results[0].delta?.errorDelta, 3);
+  const nextPromotion = await workspace.promoteCandidate(followUp, nextRun, { force: true });
+  assert.equal(nextPromotion.delta.errorDelta, 3);
   assert.equal((await workspace.resetMainWorkspace()).untouched, true);
 });

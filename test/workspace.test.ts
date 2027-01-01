@@ -9,6 +9,7 @@ import { Worker } from "node:worker_threads";
 import { builtInCandidates, sourceFile } from "../src/engine/candidates.ts";
 import { diagnosticDelta, git, parseDiagnostics, publicError } from "../src/engine/checks.ts";
 import { openTrustedShadow } from "../src/engine/trusted-shadow.ts";
+import { readTrustedTestResult, trustedTestNames } from "../src/engine/trusted-test-result.ts";
 import { Workspace } from "../src/engine/workspace.ts";
 import type { CandidateEvent } from "../src/engine/workspace.ts";
 
@@ -196,6 +197,105 @@ test("partial worker TAP falls back to native and cannot populate the replay cac
   assert.equal((await workspace.runCandidates([candidate])).results[0].strategy, "cached");
 });
 
+function* corruptWorkerReports(report: unknown[][], iterations: number) {
+  let seed = 0x13415926;
+  const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 16;
+  for (let i = 0; i < iterations; i++) {
+    const packet = structuredClone(report);
+    const row = next() % packet.length;
+    const field = next() % packet[row].length;
+    switch (next() % 4) {
+      case 0: packet[row][field] = { corrupt: next() }; break;
+      case 1: packet[row].splice(field, 1); break;
+      case 2: packet.splice(row, 1); break;
+      case 3: packet.splice(row, 0, [...packet[row]]); break;
+    }
+    yield packet;
+  }
+}
+
+test("trusted worker evidence requires the complete reviewed result protocol", () => {
+  const report: unknown[][] = [
+    ...trustedTestNames.map((name, index) => ["pass", index + 1, name, 0]),
+    ["plan", 5, 0],
+    ["summary", true, 5, 5, 0, 5, 0, 0, 0, 0],
+  ];
+  assert.deepEqual(readTrustedTestResult(report, ""), {
+    passed: 5, failed: 0, cases: trustedTestNames.map((name) => ({ name, passed: true })),
+  });
+  const corruptions: ((packet: unknown[][]) => void)[] = [
+    (packet) => { packet[4][2] = "rejects"; },
+    (packet) => { packet[4][2] = packet[3][2]; },
+    (packet) => { packet.splice(5, 0, [...packet[5]]); },
+    (packet) => { packet[4] = ["fail", 5, trustedTestNames[4], 0]; packet[6] = ["summary", false, 5, 4, 1, 5, 0, 0, 0, 0]; },
+    (packet) => { packet[0][1] = 2; },
+    (packet) => { packet[0][3] = 1; },
+    (packet) => { packet[6][6] = 1; },
+  ];
+  for (const corrupt of corruptions) {
+    const packet = structuredClone(report);
+    corrupt(packet);
+    assert.equal(readTrustedTestResult(packet, ""), undefined);
+  }
+  for (const packet of corruptWorkerReports(report, 1000)) assert.equal(readTrustedTestResult(packet, ""), undefined);
+  const failed = structuredClone(report);
+  failed[3] = ["fail", 4, trustedTestNames[3], 0, undefined, null];
+  failed[6] = ["summary", false, 5, 4, 1, 5, 0, 0, 0, 0];
+  assert.equal(readTrustedTestResult(failed, "")?.cases[3].detail, "Expected undefined / received null");
+});
+
+test("malformed TAP and corrupted structured worker results fall back and never become replay", async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-corrupt-tap-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const workspace = await Workspace.open(runtime, "default");
+  const legacy = await Workspace.open(runtime, "legacy");
+  const candidate = workspace.select(["a"]);
+  const [native] = (await legacy.runCandidates(legacy.select(["a"]))).results;
+  const rows = trustedTestNames.map((name, index) => "ok " + (index + 1) + " - " + name);
+  const plan = "1..5";
+  const transcripts = [
+    [[...rows.slice(0, 4), "ok 5 - rejects"], plan, "# pass 5\n# fail 0", 0],
+    [[...rows.slice(0, 4), "ok 5 - " + trustedTestNames[3]], plan, "# pass 5\n# fail 0", 0],
+    [rows, plan + "\n" + plan, "# pass 5\n# fail 0", 0],
+    [[...rows.slice(0, 4), "not " + rows[4]], plan, "# pass 4\n# fail 1", 1],
+  ] as const;
+  const faults: { replace?: (report: unknown[][]) => unknown; stdout?: string; exit?: number }[] = transcripts.map(
+    ([records, plans, summary, exit]) => ({
+      replace: () => "complete",
+      stdout: ["TAP version 13", ...records, plans, "# tests 5", summary, ""].join("\n"),
+      exit,
+    }),
+  );
+  faults.push({ exit: 1 }, ...Array.from({ length: 4 }, (_, index) => ({
+    replace: (report: unknown[][]) => [...corruptWorkerReports(report, index + 1)].at(-1),
+  })));
+  const post = Worker.prototype.postMessage;
+  for (const { replace, stdout, exit } of faults) {
+    const fault = t.mock.method(Worker.prototype, "postMessage", function (this: Worker, job: unknown) {
+      const emit = this.emit;
+      this.emit = function (event: string | symbol, ...args: unknown[]) {
+        if (event === "message" && replace) {
+          if (stdout) this.stdout!.emit("data", stdout);
+          return emit.call(this, event, replace(args[0] as unknown[][]));
+        }
+        return emit.call(this, event, ...(event === "exit" && exit !== undefined ? [exit] : args));
+      };
+      post.call(this, job);
+    });
+    try {
+      const [fallback] = (await workspace.runCandidates(candidate)).results;
+      assert.equal(fallback.strategy, undefined);
+      assert.deepEqual(fallback.tests, native.tests);
+      assert.deepEqual(fallback.diagnostics, native.diagnostics);
+      assert.deepEqual(fallback.delta, native.delta);
+    } finally {
+      fault.mock.restore();
+    }
+  }
+  assert.equal((await workspace.runCandidates(candidate)).results[0].strategy, "virtual");
+  assert.equal((await workspace.runCandidates(candidate)).results[0].strategy, "cached");
+});
+
 test("trusted worker reserve replenishes up to three single-use workers and expires while idle", async (t) => {
   const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-reserve-"));
   t.after(() => rm(runtime, { recursive: true, force: true }));
@@ -215,6 +315,37 @@ test("trusted worker reserve replenishes up to three single-use workers and expi
     assert.equal(workspace.getWorkerReserveStats()?.idle, 0);
     assert.ok(workspace.getWorkerReserveStats()!.idleExpired >= 3);
     assert.equal((await workspace.runBuiltInVariant(3)).results[0].strategy, "virtual");
+  } finally {
+    sent.mock.restore();
+  }
+});
+
+test("trusted validation shares a three-worker live budget and releases undispatched leases on cancel", async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-worker-budget-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const first = await Workspace.open(join(runtime, "first"), "default");
+  const second = await Workspace.open(join(runtime, "second"), "default");
+  const sent = t.mock.method(Worker.prototype, "postMessage");
+  try {
+    const controller = new AbortController();
+    await assert.rejects(first.runCandidates(first.candidates, ({ step }) => {
+      if (step === "applying_patch") controller.abort(new Error("cancel before dispatch"));
+    }, controller.signal), /cancel before dispatch/);
+    assert.equal(sent.mock.callCount(), 0);
+    assert.equal(first.getWorkerReserveStats()?.live, 0);
+
+    let peak = 0;
+    const results = await Promise.all(Array.from({ length: 8 }, (_, index) => {
+      const workspace = index % 2 ? first : second;
+      return workspace.runBuiltInVariant(index + 1, () => {
+        peak = Math.max(peak, workspace.getWorkerReserveStats()!.live);
+      });
+    }));
+    assert.equal(peak, 3);
+    assert.equal(sent.mock.callCount(), 24);
+    assert.equal(new Set(sent.mock.calls.map(({ this: worker }) => worker)).size, 24);
+    assert.ok(results.every(({ mainUntouched, results }) => mainUntouched && results.every(({ strategy, tests }) =>
+      strategy === "virtual" && tests?.cases.length === 5)));
   } finally {
     sent.mock.restore();
   }

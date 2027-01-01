@@ -1,8 +1,8 @@
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { builtInCandidates, sourceFile } from "./candidates.ts";
 import type { Candidate } from "./candidates.ts";
-import { diagnose, diagnosticDelta, git, projectRoot, runTargetedTests } from "./checks.ts";
+import { command, diagnose, diagnosticDelta, git, projectRoot, runTargetedTests } from "./checks.ts";
 import type { Diagnostic } from "./checks.ts";
 
 export type Step = "queued" | "creating_worktree" | "applying_patch" | "running_lsp" | "running_tests" | "done" | "error";
@@ -27,6 +27,9 @@ export interface Validation {
 }
 
 export const customId = "custom";
+const baselineTag = "shadowlsp-baseline";
+const baselineSubject = "Baseline sample workspace";
+const unsigned = ["-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"];
 
 export class Workspace {
   readonly root: string;
@@ -51,18 +54,27 @@ export class Workspace {
     const root = resolve(runtime);
     const template = join(projectRoot, "sample-template");
     const main = join(root, "sample-repo");
-    await mkdir(root, { recursive: true });
+    await mkdir(main, { recursive: true });
     try {
-      await mkdir(main);
-      await cp(template, main, { recursive: true });
-      await git(["init", "-b", "main"], main);
-      await git(["add", "--all"], main);
-      await Workspace.commit(main, "Baseline sample workspace");
-      await git(["tag", "shadowlsp-baseline"], main);
+      await access(join(main, ".git"));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      await git(["init", "-b", "main"], main);
     }
-    const commit = await git(["rev-parse", "shadowlsp-baseline"], main);
+    if ((await command("git", ["rev-parse", "--verify", "--quiet", "HEAD"], main)).code === 1) {
+      await cp(template, main, { recursive: true });
+      await git(["add", "--all"], main);
+      await Workspace.commit(main, baselineSubject);
+    }
+    const tagRef = "refs/tags/" + baselineTag;
+    if ((await command("git", ["rev-parse", "--verify", "--quiet", tagRef], main)).code === 1) {
+      const rootCommit = await git(["rev-list", "--max-parents=0", "HEAD"], main);
+      if (rootCommit.includes("\n") || await git(["show", "-s", "--format=%s", rootCommit], main) !== baselineSubject) {
+        throw new Error("The generated repository is missing its original baseline commit");
+      }
+      await git([...unsigned, "tag", baselineTag, rootCommit], main);
+    }
+    const commit = await git(["rev-parse", "--verify", tagRef + "^{commit}"], main);
     const baselineSource = await readFile(join(template, sourceFile), "utf8");
     const workspace = new Workspace(root, builtInCandidates(baselineSource), [], commit);
     const head = await git(["rev-parse", "HEAD"], main);
@@ -82,7 +94,7 @@ export class Workspace {
   }
 
   private static commit(cwd: string, subject: string, body = "") {
-    return git(["-c", "user.name=ShadowLSP", "-c", "user.email=demo@shadowlsp.local", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "commit", "-m", subject, "-m", body], cwd);
+    return git([...unsigned, "-c", "user.name=ShadowLSP", "-c", "user.email=demo@shadowlsp.local", "-c", "core.hooksPath=/dev/null", "commit", "-m", subject, "-m", body], cwd);
   }
 
   private worktreeStatus() {

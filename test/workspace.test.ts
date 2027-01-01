@@ -56,7 +56,10 @@ test("competing worktrees validate in parallel; promotion and reset update only 
   assert.deepEqual(promotion.workspace.diagnostics, []);
   assert.equal(promotion.tests.passed, 5);
   assert.notEqual(await readMain(), original);
+  await git(["config", "--local", "tag.gpgSign", "true"], workspace.main);
+  await git(["tag", "-d", "shadowlsp-baseline"], workspace.main);
   assert.deepEqual((await (await Workspace.open(runtime)).getMainWorkspaceStatus()).diagnostics, []);
+  assert.equal(await git(["rev-parse", "refs/tags/shadowlsp-baseline"], workspace.main), before.commit);
   await assert.rejects(workspace.runCandidates(workspace.candidates), /Reset to the clean baseline/);
   assert.deepEqual(await workspace.resetMainWorkspace(), before);
   assert.equal(await readMain(), original);

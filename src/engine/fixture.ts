@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { sourceFile } from "./candidates.ts";
 import { command } from "./checks.ts";
@@ -12,6 +12,15 @@ const reviewedFiles = new Map([
   [testFile, "39b5ba8fb869f99120b6acf84e090c3f2cc651a3456a834b8e947cd0c53b94bf"],
 ]);
 export const fixturePaths = [...reviewedFiles.keys()];
+
+export async function normalizeFixtureLineEndings(directory: string) {
+  await Promise.all(fixturePaths.map(async (path) => {
+    const target = join(directory, path);
+    const text = await readFile(target, "utf8");
+    const normalized = text.replaceAll("\r\n", "\n");
+    if (normalized !== text) await writeFile(target, normalized);
+  }));
+}
 
 export async function readVerifiedFixture(template: string, main: string, commit: string) {
   const blobs = await Promise.all([...reviewedFiles].map(async ([path, expected]) => {

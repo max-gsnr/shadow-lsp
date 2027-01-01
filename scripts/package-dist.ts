@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fixturePaths } from "../src/engine/fixture.ts";
+import { normalizeFixtureLineEndings } from "../src/engine/fixture.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const dist = join(root, "dist");
@@ -18,8 +18,4 @@ await writeFile(join(dist, "package.json"), JSON.stringify(manifest, null, 2) + 
 await Promise.all(["package-lock.json", "public", "sample-template"].map(
   (path) => cp(join(root, path), join(dist, path), { recursive: true }),
 ));
-await Promise.all(fixturePaths.map(async (path) => {
-  const target = join(dist, "sample-template", path);
-  const contents = await readFile(target, "utf8");
-  await writeFile(target, contents.replaceAll("\r\n", "\n"));
-}));
+await normalizeFixtureLineEndings(join(dist, "sample-template"));

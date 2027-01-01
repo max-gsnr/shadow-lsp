@@ -62,6 +62,7 @@ async function compare() {
         assert.equal(source.split(init).length, 2);
         await writeFile(path, source.replace(init, init + `
       await cp(template, main, { recursive: true });
+      await normalizeFixtureLineEndings(main);
       await git(["add", "--force", "--", ...fixturePaths], main);
       await Workspace.commit(main, baselineSubject);
       const oid = await git(["rev-parse", "--verify", "HEAD^{commit}"], main);

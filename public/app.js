@@ -49,6 +49,16 @@ function renderWorkspace() {
   status.textContent = !workspace.clean ? "Uncommitted changes" : workspace.promoted ? "Promoted: " + workspace.promoted : workspace.untouched ? "Untouched / clean" : "Baseline changed";
   status.className = "pill " + (workspace.clean ? "good" : "bad");
   $("commit").textContent = "main @ " + workspace.commit.slice(0, 8);
+  const current = $("current-diagnostics");
+  if (workspace.diagnostics) {
+    const errors = workspace.diagnostics.filter((item) => item.severity === "error").length;
+    const warnings = workspace.diagnostics.filter((item) => item.severity === "warning").length;
+    current.textContent = errors + (errors === 1 ? " error" : " errors") + " · " + warnings + (warnings === 1 ? " warning" : " warnings");
+    current.className = "pill " + (errors ? "bad" : warnings ? "warn" : "good");
+  } else {
+    current.textContent = "Diagnostics unavailable";
+    current.className = "pill muted";
+  }
   const baseline = workspace.baselineDiagnostics;
   $("baseline-errors").textContent = baseline.filter((item) => item.severity === "error").length + " errors";
   $("baseline-warnings").textContent = baseline.filter((item) => item.severity === "warning").length + " warnings";

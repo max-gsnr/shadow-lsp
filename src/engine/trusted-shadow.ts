@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { sourceFile } from "./candidates.ts";
-import { command, parseTargetedTests } from "./checks.ts";
+import { command, parseTargetedTests, targetedTestRows } from "./checks.ts";
 import { virtualCompiler } from "./trusted-compiler.ts";
 
 const testFile = "test/task-queue.test.mjs";
@@ -42,12 +42,14 @@ const workerCode = [
   '  job = message;',
   '  const stream = run({ files: [job.testPath], isolation: "none" });',
   '  stream.on("test:fail", () => { process.exitCode = 1; });',
-  '  stream.compose(tap).pipe(process.stdout);',
-  '  parentPort.close();',
+  '  stream.compose(tap).on("end", () => {',
+  '    parentPort.postMessage("complete");',
+  '    parentPort.close();',
+  '  }).pipe(process.stdout);',
   '});',
 ].join("\n");
 
-function startWorker() {
+function startWorker(onIdleExpiry = () => {}) {
   const env: NodeJS.ProcessEnv = { ...process.env, NODE_OPTIONS: "", NO_COLOR: "1" };
   delete env.NODE_TEST_CONTEXT;
   const worker = new Worker(workerCode, { eval: true, stdout: true, stderr: true, env, execArgv: [] });
@@ -56,12 +58,17 @@ function startWorker() {
   worker.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
   worker.stderr.resume();
   let exited = false;
+  let complete = false;
+  worker.once("message", (message) => { complete = message === "complete"; });
+  const idle = setTimeout(() => {
+    onIdleExpiry();
+    void worker.terminate();
+  }, 2500).unref();
   const finished = new Promise<number>((resolve, reject) => {
     worker.once("error", reject);
-    worker.once("exit", (code) => { exited = true; resolve(code); });
+    worker.once("exit", (code) => { clearTimeout(idle); exited = true; resolve(code); });
   });
   void finished.catch(() => {});
-  const idle = setTimeout(() => { void worker.terminate(); }, 2500).unref();
   return {
     available: () => !exited,
     async run(cwd: string, test: string, source: string, signal?: AbortSignal) {
@@ -77,14 +84,16 @@ function startWorker() {
         worker.postMessage({ testPath, test, source, testUrl: pathToFileURL(testPath).href, sourceUrl: pathToFileURL(join(cwd, sourceFile)).href });
         const code = await finished;
         cancellation.throwIfAborted();
-        const reportedFailures = /^# fail (\d+)\r?$/m.exec(stdout)?.[1];
-        if (!/^# tests 5\r?$/m.test(stdout) || reportedFailures === undefined) throw new Error("Incomplete virtual test report");
-        const result = parseTargetedTests({ stdout, code }, cwd);
-        const failures = result.cases.filter((item) => !item.passed).length;
-        if (result.cases.length !== 5 || failures !== Number(reportedFailures) || code !== (failures ? 1 : 0)) {
+        const rows = targetedTestRows(stdout);
+        const failures = rows.filter(([, status]) => status === "not ok").length;
+        const counts = [...stdout.matchAll(/^# (tests|pass|fail) (\d+)\r?$/gm)];
+        if (!complete || rows.length !== 5 || rows.some(([, , id], index) => id !== String(index + 1)) ||
+            !/^1\.\.5\r?$/m.test(stdout) || counts.length !== 3 ||
+            counts.some(([, key, count], index) => key !== ["tests", "pass", "fail"][index] ||
+              Number(count) !== [5, 5 - failures, failures][index]) || code !== (failures ? 1 : 0)) {
           throw new Error("Virtual test worker exited unexpectedly");
         }
-        return result;
+        return parseTargetedTests({ stdout, code }, cwd);
       } finally {
         cancellation.removeEventListener("abort", abort);
         await worker.terminate();
@@ -121,7 +130,30 @@ export async function openTrustedShadow(template: string, main: string, commit: 
     if (source === undefined) return;
     sources.set(id, source);
   }
-  const ready = incremental ? Array.from({ length: sources.size }, startWorker) : [];
+  const ready: ReturnType<typeof startWorker>[] = [];
+  const reserve = { replenished: 0, leased: 0, idleExpired: 0 };
+  let usedWorker = false;
+  function fillReserve() {
+    for (let i = ready.length - 1; i >= 0; i--) {
+      if (!ready[i].available()) ready.splice(i, 1);
+    }
+    while (ready.length < sources.size) {
+      try {
+        const spare = startWorker(() => {
+          const index = ready.indexOf(spare);
+          if (index !== -1) {
+            ready.splice(index, 1);
+            reserve.idleExpired++;
+          }
+        });
+        ready.push(spare);
+        reserve.replenished++;
+      } catch {
+        return;
+      }
+    }
+  }
+  if (incremental) fillReserve();
   const sourceFor = (id: string, patch?: string) => {
     const source = patch === undefined ? sources.get(id) : overlay(baseline, patch);
     if (source === undefined) throw new Error("Built-in patch cannot be applied to the virtual snapshot");
@@ -130,10 +162,20 @@ export async function openTrustedShadow(template: string, main: string, commit: 
   return {
     baseline: () => compile("baseline", baseline),
     diagnose: (id: string, patch?: string) => compile(id, sourceFor(id, patch)),
+    reserveStats: () => ({ ...reserve, idle: ready.filter((worker) => worker.available()).length }),
+    replenish: () => {
+      if (incremental && usedWorker) {
+        usedWorker = false;
+        fillReserve();
+      }
+    },
     prepareTest: (id: string, patch?: string) => {
       const source = sourceFor(id, patch);
-      const worker = ready.pop();
-      const selected = worker?.available() ? worker : startWorker();
+      usedWorker = true;
+      let selected = ready.pop();
+      while (selected && !selected.available()) selected = ready.pop();
+      if (selected) reserve.leased++;
+      else selected = startWorker();
       return (signal?: AbortSignal) => selected.run(template, test, source, signal);
     },
   };

@@ -209,6 +209,10 @@ export class Workspace {
       .then(({ results, mainUntouched }) => ({ results, mainUntouched }));
   }
 
+  getWorkerReserveStats() {
+    return this.shadow?.reserveStats();
+  }
+
   private async validate(candidates: Candidate[], emit: (event: CandidateEvent) => void, signal: AbortSignal | undefined, fresh: boolean): Promise<Validation> {
     signal?.throwIfAborted();
     if (this.mutating) throw new Error("Workspace is being updated");
@@ -238,6 +242,11 @@ export class Workspace {
       return { results, baseCommit: status.commit, mainUntouched: after.clean && after.commit === status.commit };
     } finally {
       this.activeRuns--;
+      if (!this.activeRuns && this.shadow) {
+        setImmediate(() => {
+          if (!this.activeRuns && !this.mutating) this.shadow?.replenish();
+        }).unref();
+      }
     }
   }
 

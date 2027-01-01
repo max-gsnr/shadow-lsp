@@ -3,6 +3,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { availableParallelism, cpus, platform, release, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import ts from "typescript";
@@ -11,7 +12,9 @@ import type { CandidateEvent } from "../src/engine/workspace.ts";
 
 const runs = Number(process.env.SHADOWLSP_BENCH_RUNS ?? 12);
 const repeats = Number(process.env.SHADOWLSP_BENCH_REPEATS ?? 3);
+const freshIdleMs = Number(process.env.SHADOWLSP_BENCH_IDLE_MS ?? 0);
 assert.ok(Number.isSafeInteger(runs) && runs > 0 && Number.isSafeInteger(repeats) && repeats > 0, "Benchmark runs and repeats must be positive integers");
+assert.ok(Number.isSafeInteger(freshIdleMs) && freshIdleMs >= 0 && freshIdleMs <= 60_000, "Benchmark idle milliseconds must be between 0 and 60000");
 const exec = promisify(execFile);
 const round = (n: number) => Number(n.toFixed(3));
 const modes = ["legacy", "default", "memoized replay", "docker"] as const;
@@ -38,7 +41,9 @@ async function run(mode: Mode, repeat: number) {
     const candidates = mode === "docker" ? workspace.select([], workspace.candidates[0].patch) : workspace.candidates;
     const samples = [];
     const proof = [];
+    let startupToFirstResultMs = 0;
     for (let i = 0; i <= runs; i++) {
+      if (i && freshIdleMs && (mode === "legacy" || mode === "default")) await delay(freshIdleMs);
       let queuedAt = 0;
       let doneAt = 0;
       const emit = ({ step }: CandidateEvent) => {
@@ -50,6 +55,7 @@ async function run(mode: Mode, repeat: number) {
         ? workspace.runBuiltInVariant(repeat * (runs + 1) + i + 1, emit)
         : workspace.runCandidates(candidates, emit));
       const end = performance.now();
+      if (!i) startupToFirstResultMs = round(end - openStart);
       assert.ok(result.mainUntouched && result.results.every((item) => item.step === "done" && !item.cleanupWarning), JSON.stringify(result));
       assert.ok(result.results.every(({ strategy, timings, tests }) =>
         strategy === (mode === "default" || mode === "memoized replay" && !i ? "virtual" : mode === "memoized replay" ? "cached" : undefined)
@@ -62,7 +68,7 @@ async function run(mode: Mode, repeat: number) {
         candidatePhases: result.results.map(({ timings }) => timings),
       });
     }
-    return { openMs, samples, proof, baseline };
+    return { openMs, startupToFirstResultMs, samples, proof, baseline, workerReserve: workspace.getWorkerReserveStats() };
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -80,7 +86,7 @@ async function main() {
     platform: platform(), kernel: release(), arch: process.arch,
     os: /^PRETTY_NAME="?([^"\n]+)"?$/m.exec(await readFile("/etc/os-release", "utf8").catch(() => ""))?.[1],
     cpu: cpus()[0]?.model, logicalCpus: cpus().length, availableParallelism: availableParallelism(), ramBytes: totalmem(),
-    repeats, runsPerRepeat: runs,
+    repeats, runsPerRepeat: runs, freshIdleMs,
   };
   const fresh = { legacy: [], default: [] } as Record<"legacy" | "default", Awaited<ReturnType<typeof child>>[]>;
   const replay = [];
@@ -98,14 +104,17 @@ async function main() {
     return {
       openingMs: stats(series.map(({ openMs }) => openMs)),
       firstValidationMs: stats(series.map(({ samples }) => samples[0].wall)),
-      openPlusFirstValidationMs: stats(series.map(({ openMs, samples }) => openMs + samples[0].wall)),
+      startupToFirstResultMs: stats(series.map(({ startupToFirstResultMs }) => startupToFirstResultMs)),
       warmWallMs: stats(warm.map(({ wall }) => wall)),
       warmOuterWindowsMs: stats(warm.map(({ beforeQueued, afterDone }) => beforeQueued + afterDone)),
-      batches: series.map(({ openMs, samples }) => ({ openMs, warmWallMs: stats(samples.slice(1).map(({ wall }) => wall)), samples })),
+      batches: series.map(({ openMs, startupToFirstResultMs, samples, workerReserve }) => ({
+        openMs, startupToFirstResultMs, warmWallMs: stats(samples.slice(1).map(({ wall }) => wall)), workerReserve, samples,
+      })),
     };
   };
   const legacy = describe(fresh.legacy);
   const optimized = describe(fresh.default);
+  const pairedBatchP50Speedups = legacy.batches.map(({ warmWallMs }, index) => round(warmWallMs.p50 / optimized.batches[index].warmWallMs.p50));
   const sandbox = docker.length ? {
     engine: (await exec("docker", ["version", "--format", "{{.Server.Version}}"])).stdout.trim(),
     imageId: (await exec("docker", ["image", "inspect", "--format", "{{.Id}}", "node:24-bookworm-slim"])).stdout.trim(),
@@ -113,7 +122,10 @@ async function main() {
   } : undefined;
   console.log(JSON.stringify({
     environment, units: "ms", outlierPolicy: "Flag values above Q3 + 1.5 IQR; retain all samples in every statistic.",
-    equalWorkFreshPatches: { legacy, optimized, exactEvidenceParity: true, warmP50Speedup: round(legacy.warmWallMs.p50 / optimized.warmWallMs.p50) },
+    equalWorkFreshPatches: {
+      legacy, optimized, exactEvidenceParity: true, pairedBatchP50Speedups,
+      warmP50SpeedupRange: { min: Math.min(...pairedBatchP50Speedups), max: Math.max(...pairedBatchP50Speedups) },
+    },
     "memoized replay": describe(replay), docker: sandbox,
   }, null, 2));
 }

@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import { builtInCandidates, sourceFile } from "../src/engine/candidates.ts";
 import { diagnosticDelta, git, parseDiagnostics, publicError } from "../src/engine/checks.ts";
@@ -164,6 +165,59 @@ test("virtual and cached built-ins match native CLI results and retain live Git 
   const fallback = await altered.runCandidates(altered.select(["a"]));
   assert.equal(fallback.results[0].strategy, undefined);
   assert.equal(fallback.results[0].tests?.passed, 6);
+});
+
+test("partial worker TAP falls back to native and cannot populate the replay cache", async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-partial-tap-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const workspace = await Workspace.open(runtime, "default");
+  const legacy = await Workspace.open(runtime, "legacy");
+  const [candidate] = workspace.select(["a"]);
+  const native = (await legacy.runCandidates(legacy.select(["a"]))).results[0];
+  assert.equal(native.tests?.passed, 5);
+  const fault = t.mock.method(Worker.prototype, "postMessage", function (this: Worker) {
+    const rows = native.tests!.cases.slice(0, 4).map(({ name }, index) => "ok " + (index + 1) + " - " + name);
+    this.stdout!.emit("data", ["TAP version 13", ...rows, "1..5", "# tests 5", "# pass 4", "# fail 1", ""].join("\n"));
+    this.emit("message", "complete");
+    void this.terminate();
+  });
+  try {
+    const fallback = (await workspace.runCandidates([candidate])).results[0];
+    assert.equal(fallback.strategy, undefined);
+    assert.deepEqual(fallback.tests, native.tests);
+    assert.deepEqual(fallback.diagnostics, native.diagnostics);
+    assert.deepEqual(fallback.delta, native.delta);
+  } finally {
+    fault.mock.restore();
+  }
+  const retry = (await workspace.runCandidates([candidate])).results[0];
+  assert.equal(retry.strategy, "virtual");
+  assert.deepEqual(retry.tests, native.tests);
+  assert.equal((await workspace.runCandidates([candidate])).results[0].strategy, "cached");
+});
+
+test("trusted worker reserve replenishes up to three single-use workers and expires while idle", async (t) => {
+  const runtime = await mkdtemp(join(tmpdir(), "shadowlsp-reserve-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const workspace = await Workspace.open(runtime, "default");
+  const sent = t.mock.method(Worker.prototype, "postMessage");
+  try {
+    for (const variant of [1, 2]) {
+      const result = await workspace.runBuiltInVariant(variant);
+      assert.ok(result.results.every(({ strategy }) => strategy === "virtual"));
+      await nextTurn();
+      assert.equal(workspace.getWorkerReserveStats()?.idle, 3);
+    }
+    assert.equal(sent.mock.callCount(), 6);
+    assert.equal(new Set(sent.mock.calls.map(({ this: worker }) => worker)).size, 6);
+    assert.ok(workspace.getWorkerReserveStats()!.leased >= 3);
+    await delay(2600);
+    assert.equal(workspace.getWorkerReserveStats()?.idle, 0);
+    assert.ok(workspace.getWorkerReserveStats()!.idleExpired >= 3);
+    assert.equal((await workspace.runBuiltInVariant(3)).results[0].strategy, "virtual");
+  } finally {
+    sent.mock.restore();
+  }
 });
 
 test("CRLF template checkouts match the canonical Git blobs and virtual overlays", async (t) => {

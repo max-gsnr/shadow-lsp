@@ -4,7 +4,7 @@ import { builtInCandidates, sourceFile } from "./candidates.ts";
 import type { Candidate } from "./candidates.ts";
 import { command, diagnose, diagnosticDelta, git, projectRoot, publicError, runTargetedTests } from "./checks.ts";
 import type { Diagnostic } from "./checks.ts";
-import { fixturePaths, readVerifiedFixture, testFile } from "./fixture.ts";
+import { fixturePaths, normalizeFixtureLineEndings, readVerifiedFixture, testFile } from "./fixture.ts";
 import { removeShadow, sweepShadows, withRepoLock } from "./repo-lock.ts";
 import type { openTrustedShadow } from "./trusted-shadow.ts";
 
@@ -37,6 +37,7 @@ export const maxPatchBytes = 32_768;
 const baselineTag = "shadowlsp-baseline";
 const baselineSubject = "Baseline sample workspace";
 const unsigned = ["-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"];
+const noHooks = ["-c", "core.hooksPath=/dev/null"];
 const statusOptions = ["--untracked-files=normal", "--no-show-stash", "--ignore-submodules=none"];
 const logOptions = ["--no-show-signature", "--no-notes", "--no-decorate", "--encoding=UTF-8", "--no-color"];
 const runtimePath = () => process.env.SHADOWLSP_RUNTIME ?? join(projectRoot, ".shadow-lsp-runtime");
@@ -102,7 +103,8 @@ export class Workspace {
     }
     if (!await Workspace.hasRef(main, "HEAD")) {
       await cp(template, main, { recursive: true });
-      await git(["add", "--force", "--", ...fixturePaths], main);
+      await normalizeFixtureLineEndings(main);
+      await git(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "add", "--force", "--", ...fixturePaths], main);
       await Workspace.commit(main, baselineSubject);
     }
     const tagRef = "refs/tags/" + baselineTag;
@@ -152,7 +154,7 @@ export class Workspace {
   }
 
   private static commit(cwd: string, subject: string, body = "") {
-    return git([...unsigned, "-c", "user.name=ShadowLSP", "-c", "user.email=demo@shadowlsp.local", "-c", "core.hooksPath=/dev/null",
+    return git([...unsigned, "-c", "user.name=ShadowLSP", "-c", "user.email=demo@shadowlsp.local", ...noHooks,
       "-c", "i18n.commitEncoding=UTF-8", "commit", "--cleanup=verbatim", "-m", subject, "-m", body], cwd);
   }
 
@@ -382,7 +384,7 @@ export class Workspace {
       const candidatePath = join(temp, "checkout");
       await withRepoLock(this.root, async () => {
         signal?.throwIfAborted();
-        await git(["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", candidatePath, baseCommit], this.main);
+        await git([...noHooks, "worktree", "add", "--detach", candidatePath, baseCommit], this.main);
       });
       worktree = candidatePath;
       await symlink(join(projectRoot, "node_modules"), join(worktree, "node_modules"), "dir");
@@ -467,7 +469,7 @@ export class Workspace {
         this.current = { commit: await git(["rev-parse", "HEAD"], this.main), diagnostics };
         return { workspace: await this.readMainWorkspaceStatus(), tests, delta: diagnosticDelta(status.diagnostics, diagnostics) };
       } catch (error) {
-        await git(["restore", "--source=HEAD", "--staged", "--worktree", "--", sourceFile], this.main);
+        await git([...noHooks, "restore", "--source=HEAD", "--staged", "--worktree", "--", sourceFile], this.main);
         throw error;
       } finally {
         await rm(temp, { recursive: true, force: true });

@@ -182,7 +182,7 @@ The bundled app and runtime Git configuration are trusted host input, not a sand
 
 | Git call | Pinned or verified | Intentionally trusted |
 | --- | --- | --- |
-| `init`, bootstrap `add` | Explicit branch and empty template; force-add only the manifest paths; independently verify the committed root tree. | Git object/ref storage format (including SHA-256), checkout conversion and local attrs; an incompatible staged fixture fails instead of becoming a baseline. |
+| `init`, bootstrap `add` | Explicit branch and empty template; normalize the copied manifest files to LF, force-add only those paths with `core.autocrlf=false` and `core.safecrlf=false`, and independently verify the committed root tree. | Git object/ref storage format (including SHA-256), checkout conversion and local attrs; an incompatible staged fixture fails instead of becoming a baseline. |
 | `rev-parse`, `rev-list`, root `show`, `tag` | Named refs or HEAD, explicit tagged commit peeling, distinguish probe errors, single root and baseline subject plus manifest before creating/recovering tag; tag signing off. | Ref storage and ref-transaction hooks on tag; tagged runtimes remain trusted. |
 | `ls-tree` | Exact manifest entries, regular modes and blob IDs based on reviewed bytes; no virtual gitlinks or extra files. | Git's object store and read semantics. |
 | Short and porcelain v2 `status` | No optional locks; explicit untracked enumeration and submodule visibility; no stash or short-format branch header. Fast path verifies the exact baseline OID and rejects non-header records. Monitor, ignoreStat and untracked cache off. | Repository/global ignore and excludes, filesystem layout, index flags and filemode semantics; native inspection still relies on Git for submodules. |
@@ -190,7 +190,39 @@ The bundled app and runtime Git configuration are trusted host input, not a sand
 | `apply`, staged `diff` | Explicit matching/whitespace policy, NUL-delimited one-file numstat, indexed apply and a single verified regular-file modification record; no rename or external diff/text conversion in the check. | Checkout EOL and local attributes, file mode, index semantics and configured filters. |
 | Detached `worktree add`, forced `worktree remove`, `prune` | Explicit base/path, no add hooks, explicit forced removal and immediate prune under the app lock. | Git checkout, filter, submodule, and worktree metadata semantics. |
 | `commit` | Explicit identity and message, UTF-8, verbatim cleanup, no signing or hooks. | Git's index/commit mechanics; promotion rechecks the applied change on main. |
-| `reset --hard`, `restore` | Reset checks status under the lock and uses the baseline commit; rollback restores only the allowed path from HEAD. | Git's checkout/attribute and submodule policies; reset is not covered by the commit-scoped hook override. |
+| `reset --hard` | Checks status under the lock and uses the baseline commit. The reviewer observed no hook on ordinary reset. | Git's checkout/attribute, submodule and ref policies; no hook override on reset. |
+| Promotion rollback `restore` | Restores only the allowed path from HEAD in the index and working tree and disables hooks with `core.hooksPath=/dev/null`. | Git's normal checkout/attribute rules remain. |
+
+## Independent audit: Round 7 (PR #10)
+
+**Rollback hooks fixed.** The reviewer cancelled promotion after native checks launched and observed one `post-checkout` marker from rollback under each of system, global and local Git configuration; worktree creation and ordinary promotion/reset were negative controls. The rollback now uses the same hook override as commit and worktree creation. The regression forces a main recheck failure and asserts exact baseline status and no marker for all three config layers. Tag/reset policy remains as documented; this is not a global host Git sandbox.
+
+**Source CRLF bootstrap fixed.** When creating an unborn runtime, the engine canonicalizes only the four manifest-listed text files in the generated copy before staging, using the same normalization as the compiled packager. It does not rewrite the source checkout or change the committed-tree verification. LF and CRLF checkouts now bootstrap without relying on Git conversion; genuinely different fixture bytes still fail closed.
+
+**Benchmark provenance from a main-only clone.** Squash merges may hide the original capture commits. Fetch the corresponding PR head before checking out the exact `sourceCommit`:
+
+| Raw capture | Exact `sourceCommit` | Fetch command | Corresponding squash-merged main |
+| --- | --- | --- | --- |
+| Round 6 workload and clean-bootstrap captures | `3d8b8e70f1cf037e895dd186cf7161a63cc602d6` | `git fetch origin refs/pull/10/head` | `9587a2a` (PR #10) |
+| Interleaved historical cold capture | `a3a3db20aed536d3ae9549b6efe4231aaa11e508` | `git fetch origin refs/pull/8/head` | `bb4c995` (PR #8) |
+
+Verify availability with `git cat-file -t <sourceCommit>` (expected: `commit`). The corresponding main trees match the relevant harness and engine inputs. The historical cold harness separately archives the measured engine commits `a4a8d92` and `ada3b51` from main history. The Round 7 status comparison below uses `9587a2a` directly.
+
+**Preset status experiment criteria.** Adopt the narrower two-log consolidation only if full successful status and error semantics agree, and both warm workloads improve p50 by at least 1 ms with no p95 or mean increase in each of two 30-pair AB/BA blocks. For startup through the first fresh result, compare 20 alternating fresh-process pairs and require no p50, p95 or mean increase above 2%. Retain all samples. Measure on the otherwise idle project host, with no concurrent benchmark, test suite, or probe.
+
+**Decision — do not combine the subject and body reads.** The goal is to reduce status polling latency by removing one Git child without changing the locked live status or the independent HEAD read. `node scripts/audit-status-log.mjs 9587a2a` archives the same source for both arms and applies the reviewer’s NUL-delimited two-log prototype only in one copy. The checked-in [raw capture](scripts/status-log-observations.json) used Node 24.24.0 and four available logical CPUs; no other validation or benchmark was running. Successful baseline, promoted-with-issues, and dirty status matched exactly, as did the baseline and candidate evidence in the startup pairs.
+
+| Workload | Current p50 / p95 / mean (ms) | Prototype p50 / p95 / mean (ms) | Prototype faster |
+| --- | ---: | ---: | ---: |
+| Warm baseline, block 1 | 16.462 / 25.173 / 18.222 | 12.773 / 17.068 / 14.120 | 28/30 |
+| Warm baseline, block 2 | 16.622 / 33.202 / 18.739 | 12.708 / 22.754 / 14.116 | 26/30 |
+| Warm promoted, block 1 | 20.416 / 30.692 / 22.976 | 15.150 / 22.221 / 15.953 | 27/30 |
+| Warm promoted, block 2 | 31.740 / 55.023 / 33.841 | 20.003 / 35.587 / 22.238 | 27/30 |
+| Startup through first fresh result | 1441.279 / 1586.697 / 1463.908 | 1432.702 / 1637.236 / 1426.106 | 12/20 |
+
+The warm gain reproduced, including a promoted mean improvement that the reviewer did not see. But startup p95 increased **3.19%**, exceeding the 2% threshold; 20 pairs do not establish a persistent regression or isolate its cause. The prototype matched the separate reads for an empty root, multiline body and promotion marker, detached HEAD, merge, and ISO-8859-1 input decoded as UTF-8. The combined and separate `log` calls returned identical unborn-HEAD and missing-object errors, and the independent HEAD query was unchanged. The probe checks Git command outcomes, not all possible error arrival orders or races with external ref updates. A combined parser also adds a delimiter boundary and fail-closed path that would need malformed-object coverage before adoption. Keep the current implementation; repeat with more blocked startup observations before relaxing the criterion, and verify malformed-object handling and external ref transitions if revisiting the parser.
+
+**Clean-bootstrap shortcut remains inconclusive.** The reviewer’s 20-pair rerun improved startup p50/p95/mean from 1173.864/1340.687/1191.988 to 1159.170/1296.694/1162.141 ms and won 12 pairs, but open p50 rose from 1044.531 to 1049.744 ms. This disagrees with the project startup median direction despite exact evidence and the same four-call saving. Retain one verified creation/recovery path, including the new normalization in both study arms. The published equal-work run remains the historical Round 6 capture; Round 7 does not change the warm validation commands or dispatch path.
 
 ## Independent audit: Round 1 response
 

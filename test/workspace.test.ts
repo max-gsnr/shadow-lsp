@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
+import { pathToFileURL } from "node:url";
 import { builtInCandidates, sourceFile } from "../src/engine/candidates.ts";
-import { diagnosticDelta, git, parseDiagnostics, publicError } from "../src/engine/checks.ts";
+import { diagnosticDelta, git, parseDiagnostics, projectRoot, publicError } from "../src/engine/checks.ts";
+import { fixturePaths } from "../src/engine/fixture.ts";
 import { openTrustedShadow } from "../src/engine/trusted-shadow.ts";
 import { readTrustedTestResult, trustedTestNames } from "../src/engine/trusted-test-result.ts";
 import { Workspace } from "../src/engine/workspace.ts";
@@ -476,6 +478,74 @@ test("CRLF template checkouts match the canonical Git blobs and virtual overlays
 
   await writeFile(join(template, "package.json"), "{}\r\n");
   assert.equal(await openTrustedShadow(template, workspace.main, commit, patches, true), undefined);
+});
+
+test("source bootstrap canonicalizes CRLF fixture copies independently of Git conversion", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "shadowlsp-crlf-source-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const path of ["src", "sample-template", "package.json"]) {
+    await cp(join(projectRoot, path), join(root, path), { recursive: true });
+  }
+  await symlink(join(projectRoot, "node_modules"), join(root, "node_modules"), "junction");
+  for (const path of fixturePaths) {
+    const file = join(root, "sample-template", path);
+    await writeFile(file, (await readFile(file, "utf8")).replace(/\r?\n/g, "\r\n"));
+  }
+  const source: typeof import("../src/engine/workspace.ts") = await import(pathToFileURL(join(root, "src/engine/workspace.ts")).href);
+  for (const autocrlf of ["false", "true"]) {
+    await t.test(`core.autocrlf=${autocrlf} with core.safecrlf=true`, async () => {
+      const runtime = join(root, `runtime-${autocrlf}`);
+      const main = join(runtime, "sample-repo");
+      await mkdir(main, { recursive: true });
+      await git(["init", "--template=", "-b", "main"], main);
+      await git(["config", "--local", "core.autocrlf", autocrlf], main);
+      await git(["config", "--local", "core.safecrlf", "true"], main);
+      const workspace = await source.Workspace.open(runtime);
+      for (const path of fixturePaths) {
+        const input = await readFile(join(root, "sample-template", path), "utf8");
+        assert.match(input, /\r\n/);
+        assert.equal(await readFile(join(main, path), "utf8"), input.replaceAll("\r\n", "\n"));
+      }
+      const { results: [a], mainUntouched } = await workspace.runCandidates(workspace.select(["a"]));
+      assert.equal(mainUntouched, true);
+      assert.equal(a.strategy, "virtual");
+      assert.equal(a.tests?.passed, 5);
+    });
+  }
+});
+
+test("promotion rollback restores the baseline without running system, global or local hooks", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "shadowlsp-rollback-hooks-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const system = join(root, "system.gitconfig");
+  const global = join(root, "global.gitconfig");
+  const hooks = join(root, "hooks");
+  const marker = join(root, "marker");
+  await mkdir(hooks);
+  await writeFile(join(hooks, "post-checkout"), `#!/bin/sh\nprintf 'hook\\n' >> "${marker}"\n`, { mode: 0o700 });
+  for (const [key, value] of Object.entries({ GIT_CONFIG_SYSTEM: system, GIT_CONFIG_GLOBAL: global, GIT_CONFIG_NOSYSTEM: "0" })) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    process.env[key] = value;
+  }
+  const config = `[core]\n  hooksPath = "${hooks}"\n`;
+  for (const layer of ["system", "global", "local"]) {
+    await writeFile(system, layer === "system" ? config : "");
+    await writeFile(global, layer === "global" ? config : "");
+    const workspace = await Workspace.open(join(root, layer));
+    if (layer === "local") await git(["config", "--local", "core.hooksPath", hooks], workspace.main);
+    assert.equal(await git(["config", "--get", "core.hooksPath"], workspace.main), hooks);
+    const before = await workspace.getMainWorkspaceStatus();
+    const [a, b] = workspace.select(["a", "b"]);
+    const approved = await workspace.runCandidates([a]);
+    const validation = { ...approved, results: approved.results.map(result => ({ ...result, candidateId: b.id })) };
+    await assert.rejects(workspace.promoteCandidate(b, validation), /Checks failed on main; promotion was rolled back/);
+    assert.deepEqual(await workspace.getMainWorkspaceStatus(), before);
+    assert.ok(!(await readdir(root)).includes("marker"), layer);
+  }
 });
 
 test("a test suite that cannot import patched source fails validation and cannot promote", async (t) => {

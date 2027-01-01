@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101113">
+  <title>ShadowLSP — Workspace Inspector</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+  <header class="nav">
+    <div class="nav-inner">
+      <div class="brand"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg> ShadowLSP</div>
+      <span class="nav-slash">/</span><span class="nav-caption">Workspace Inspector</span>
+      <span class="nav-right"><span class="dot"></span> LOCAL WORKSPACE</span>
+    </div>
+  </header>
+  <main>
+    <section class="hero" aria-labelledby="title">
+      <div class="hero-grid" aria-hidden="true"></div>
+      <div class="hero-copy">
+        <div class="eyebrow"><span class="dot"></span> ISOLATED PATCH VALIDATION</div>
+        <h1 id="title">Shadow workspaces</h1>
+        <p>Test competing patches in parallel without touching your main tree. Compare real diagnostics and test results, then promote the patch you choose.</p>
+        <div class="actions">
+          <button id="run" class="primary" disabled><span aria-hidden="true">▷</span> Run Shadow Validation</button>
+          <button id="reset" class="secondary" disabled><span aria-hidden="true">↺</span> Reset Repo</button>
+        </div>
+      </div>
+      <div class="repo-box">
+        <div class="repo-label"><span aria-hidden="true">↳</span> MAIN WORKSPACE</div>
+        <strong>dispatch-queue</strong>
+        <div id="repo-status" class="pill muted">Connecting…</div>
+        <code id="commit">main</code>
+        <div class="repo-label">CURRENT TYPESCRIPT DIAGNOSTICS</div>
+        <div id="current-diagnostics" class="pill muted" role="status">Pending</div>
+      </div>
+    </section>
+    <section class="baseline" aria-label="Baseline diagnostics">
+      <details>
+        <summary>
+          <span class="baseline-icon" aria-hidden="true">◎</span>
+          <span class="baseline-title"><strong>Baseline diagnostics</strong><small>TypeScript · original commit</small></span>
+          <span class="pill bad" id="baseline-errors">— errors</span>
+          <span class="pill muted" id="baseline-warnings">— warnings</span>
+        </summary>
+        <ul class="diagnostic-list" id="baseline-list"></ul>
+      </details>
+    </section>
+    <section aria-labelledby="candidates-title">
+      <div class="section-head">
+        <div><div class="eyebrow section-label">VALIDATION MATRIX</div><h2 id="candidates-title">Patch candidates</h2></div>
+        <button id="open-custom" class="secondary" disabled><span aria-hidden="true">+</span> Custom patch</button>
+      </div>
+      <div id="notice" class="notice" role="status" hidden></div>
+      <div id="cards" class="cards" aria-label="Patch candidates"></div>
+    </section>
+    <footer><span>SHADOWLSP <b>·</b> WORKSPACE INSPECTOR</span><span>GIT WORKTREES <b>·</b> TYPESCRIPT <b>·</b> NODE TEST</span></footer>
+  </main>
+  <dialog id="custom-dialog">
+    <form id="custom-form">
+      <div class="eyebrow">ADD CANDIDATE</div><h2>Custom unified diff</h2>
+      <p>Changes may edit only <code>src/task-queue.ts</code>. Custom patches run in Docker with networking disabled.</p>
+      <label for="patch">Unified diff</label>
+      <textarea id="patch" placeholder="diff --git a/src/task-queue.ts b/src/task-queue.ts" spellcheck="false" required maxlength="32768"></textarea>
+      <div class="actions"><button type="submit" class="primary">Save patch</button><button type="button" id="close-custom" class="secondary">Cancel</button><button type="button" id="remove-custom" class="ghost" hidden>Remove patch</button></div>
+    </form>
+  </dialog>
+</body>
+</html>
